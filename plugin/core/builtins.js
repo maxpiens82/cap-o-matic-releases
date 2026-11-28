@@ -1,4 +1,4 @@
-// The built-in presets: twenty-six caption looks shipped with Cap-o-matic, read-only in the panel
+// The built-in presets: thirty caption looks shipped with Cap-o-matic, read-only in the panel
 // (apply or duplicate). Twelve on the first base styles, proposed from 2026 short-form caption
 // trends, the twelve Whip studies (design/styles/whip.html), one per pattern, all approved by the
 // user; and two Stacked looks modelled on a reel the owner sent (2026-11-10). Every font is OFL and bundled by the installer (installer/fonts). Pure data.
@@ -11,7 +11,8 @@
     // maxWords and maxChars are per line (since 0.2.3; before, maxWords counted the whole caption).
     const rules = (maxWords, maxChars, lines) => ({ maxWords, maxChars, lines, sentenceBreak: true, pauseBreak: true, pauseSeconds: 0.4, perLine: true });
     const shadow = (opacity, distance, softness, angle = 270) => ({ on: opacity > 0, color: '#000000', opacity: opacity || 60, distance, angle, softness });
-    const brush = (color, size) => ({ color, size, font: '', fontStyle: '' });
+    // figures: paint the numbers with it when captions are built ("Dato", edit.paintFigures).
+    const brush = (color, size, figures) => Object.assign({ color, size, font: '', fontStyle: '' }, figures ? { figures: true } : {});
     const outline = (width) => ({ on: true, color: '#000000', width });
     const NO_SHADOW = shadow(0, 6, 8);
     // Motion (comp.js fadeKeys, trackingStart): only on the eight Pro presets (MONETIZATION.md, the
@@ -25,7 +26,7 @@
     const ALL_MARKS = { '.': true, ',': true, '!': true, '?': true, '"': true, '—': true, ':': true, ';': true };
     const whip = (pattern, distance, [inFrames, overshoot], [outFrames, stagger], extra) => Object.assign({
         pattern, inMode: 'pattern', inAngle: 0, outMode: 'pattern', outAngle: 0, distance, inFrames, outFrames, overshoot, stagger,
-        shutter: 180, scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: ''
+        shutter: 180, scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: '', accent: ''
     }, extra);
 
     // id: stable key; name: Spanish (also the name a copy or a pack gets), en: English; after: what
@@ -130,7 +131,29 @@
             look: { font: 'Montserrat', fontStyle: 'ExtraBold', caseMode: 'upper', strip: ALL_MARKS, shadow: shadow(60, 4, 20), fade: fade(6, 9), whip: whip('stack', 12, [13, 0], [10, 0], { shutter: 0, spacing: -12 }) } },
         { id: 'apilado-bajo', name: 'Apilado bajo', en: 'Stacked Low', after: 'Stacked in the lower third, for shots with a busy top',
             style: 'whip', rules: rules(4, 20, 1), brush: brush('#FFD93B', 1),
-            look: { font: 'Montserrat', fontStyle: 'ExtraBold', caseMode: 'upper', strip: ALL_MARKS, shadow: shadow(60, 4, 20), fade: fade(6, 9), whip: whip('stack', 12, [13, 0], [10, 0], { shutter: 0, spacing: -12, y: 78 }) } }
+            look: { font: 'Montserrat', fontStyle: 'ExtraBold', caseMode: 'upper', strip: ALL_MARKS, shadow: shadow(60, 4, 20), fade: fade(6, 9), whip: whip('stack', 12, [13, 0], [10, 0], { shutter: 0, spacing: -12, y: 78 }) } },
+        // From the caption trends in real-estate reels (design/research/real-estate-captions,
+        // 2026-11-28): the size hierarchy of the "viral realtor captions", and numbers as the hero.
+        { id: 'jerarquia', name: 'Jerarquía', en: 'Hierarchy', after: 'viral realtor captions: small linking words, big key words, one in color; numbers painted',
+            style: 'whip', rules: rules(5, 28, 1), brush: brush('#FFD93B', 1, true),
+            look: { font: 'Montserrat', fontStyle: 'ExtraBold', caseMode: 'as', strip: ALL_MARKS, shadow: shadow(60, 4, 18), fade: fade(4, 6),
+                whip: whip('tiers', 10, [8, 0], [6, 1], { shutter: 90, spacing: -8, accent: '#FFD93B' }) } },
+        { id: 'dato', name: 'Dato', en: 'Big Number', after: '"Over 2 Acres": white captions, every figure big in yellow (m², rooms, price)',
+            style: 'pop', rules: rules(3, 15, 1), brush: brush('#FFD93B', 1.3, true),
+            look: { font: 'Montserrat', fontStyle: 'ExtraBold', size: 130, y: 64, caseMode: 'upper', accent: '#FFFFFF', pop: false, outline: outline(0.09), shadow: shadow(55, 5, 10),
+                fade: fade(3, 3) } },
+        // Captions.ai's Linen, "the luxury style for real estate": an editorial italic serif on a
+        // cream card, the spoken word in terracotta, numbers set upright.
+        { id: 'revista', name: 'Revista', en: 'Magazine', after: 'Linen: italic serif on a cream card, terracotta spoken word, upright figures',
+            style: 'ribbon', rules: rules(4, 22, 1), brush: Object.assign(brush('#8A3B12', 1.1, true), { font: 'DM Serif Display', fontStyle: 'Regular' }),
+            look: { font: 'DM Serif Display', fontStyle: 'Italic', size: 112, y: 70, caseMode: 'lower', color: '#2A211B', accent: '#B5562B', box: { color: '#F3EBDD', opacity: 94 },
+                shadow: NO_SHADOW, fade: fade(5, 5) } },
+        // "Hey SARAH / I have a problem": the first caption is the hook, bigger, its key word in pink
+        // and an italic serif against the heavy capitals (edit.hookCaption).
+        { id: 'gancho', name: 'Gancho', en: 'Hook', after: 'a big first caption, its key word pink in an italic serif; the rest clean white',
+            style: 'pop', rules: rules(3, 15, 1), brush: brush('#FFD93B', 1.15, true),
+            look: { font: 'Montserrat', fontStyle: 'ExtraBold', size: 125, y: 62, caseMode: 'upper', accent: '#FFFFFF', pop: true, outline: outline(0.08), shadow: shadow(55, 5, 10),
+                fade: fade(3, 3), hook: { on: true, size: 1.5, color: '#FF3EA5', font: 'DM Serif Display', fontStyle: 'Italic' } } }
     ];
 
     // As presets: the same shape a saved or imported preset has, plus builtin/id.

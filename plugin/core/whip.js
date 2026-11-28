@@ -262,9 +262,79 @@
                 });
                 return slots;
             }
+        },
+        // Size hierarchy, the "viral realtor captions" look (research 2026-11-28,
+        // design/research/real-estate-captions): every key word on its own big row, the small words
+        // between them ("de la", "our", "and") together on small rows, all centred in a block in the
+        // upper middle. The longest key word is the accent (whip setting `accent`). Big rows rise into
+        // place, small ones drop in; each row rides its first word.
+        tiers: {
+            maxWords: 5,
+            hold: 12,
+            layout(ws) {
+                const CX = 510, BW = 760, CY = 640, TOP_MIN = 240, MAX_H = 760, KEY_PX = 200, SMALL_PX = 66, GAP = 0.1;
+                const small = ws.map((w) => isConnector(w.text, w.chars));
+                // All small ("de la que"): the longest one carries the caption.
+                if (small.every(Boolean)) small[ws.reduce((b, w, i) => (w.chars > ws[b].chars ? i : b), 0)] = false;
+                const rowsOf = [];
+                ws.forEach((w, i) => {
+                    const last = rowsOf[rowsOf.length - 1];
+                    if (small[i] && last && last.small) last.idx.push(i);
+                    else rowsOf.push({ small: small[i], idx: [i] });
+                });
+                const width = (row) => row.idx.reduce((a, i) => a + ws[i].w1, 0) + GAP * (row.idx.length - 1);
+                rowsOf.forEach((row) => {
+                    row.px = Math.min(row.small ? SMALL_PX : KEY_PX, BW / width(row));
+                    row.asc = Math.max(...row.idx.map((i) => ws[i].asc1)) * row.px;
+                    row.desc = Math.max(...row.idx.map((i) => ws[i].desc1)) * row.px;
+                });
+                const lead = (row) => (row.small ? 0.06 : 0.12) * row.px;
+                let height = rowsOf.reduce((a, r, k) => a + r.asc + r.desc + (k ? lead(r) : 0), 0);
+                // Too tall (five key words): everything shrinks together.
+                const k = height > MAX_H ? MAX_H / height : 1;
+                if (k < 1) {
+                    rowsOf.forEach((r) => {
+                        r.px *= k;
+                        r.asc *= k;
+                        r.desc *= k;
+                    });
+                    height *= k;
+                }
+                // The accent: the longest key word.
+                let accent = -1;
+                ws.forEach((w, i) => {
+                    if (!small[i] && (accent < 0 || w.chars > ws[accent].chars)) accent = i;
+                });
+                const slots = new Array(ws.length);
+                let top = Math.max(TOP_MIN, CY - height / 2);
+                rowsOf.forEach((row, r) => {
+                    if (r) top += lead(row);
+                    const base = top + row.asc;
+                    const dir = row.small ? { in: 90, out: 270 } : { in: 270, out: 90 };
+                    let x = CX - (width(row) * row.px) / 2;
+                    row.idx.forEach((i) => {
+                        const w = ws[i];
+                        slots[i] = Object.assign({ x, y: base - ((w.asc1 - w.desc1) * row.px) / 2, align: 'left', px: row.px, lead: row.idx[0], accent: i === accent }, dir);
+                        x += (w.w1 + GAP) * row.px;
+                    });
+                    top = base + row.desc;
+                });
+                return slots;
+            }
         }
     };
     const PATTERN_IDS = Object.keys(PATTERNS);
+
+    // Words that link the key ones, drawn small by Hierarchy: articles, prepositions, pronouns and the
+    // like in Spanish and English, and any other word of two letters or fewer. Never a number.
+    const CONNECTORS = new Set(('de del la las el los lo un una unos unas y e o u ni a al en con por para que se su sus mi mis tu tus le les nos me te ' +
+        'es son muy más mas tan como pero sin sobre este esta esto ese esa eso estos estas hay fue era ya si no ' +
+        'the a an and or of to in on at for with by from our your my his her its their is are was be it this that so but as we you i me us get got just').split(' '));
+    function isConnector(text, chars) {
+        const t = String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+        if (!t || /\d/.test(t)) return false;
+        return CONNECTORS.has(t) || (chars || t.length) <= 2;
+    }
 
     // ------------------------------------------------------------ settings
 
@@ -281,10 +351,11 @@
     //   scale, x, y        the whole pattern's size (%) and centre (% of the frame from top left)
     //   spacing            extra letter spacing, % of an em (down to −15: tighter)
     //   glow, bar          a glow behind the words, an underline bar: colours, '' = none
+    //   accent             the colour of a pattern's accent word (Hierarchy's longest key word), '' = none
     const DEFAULTS = {
         pattern: 'line', inMode: 'pattern', inAngle: 290, outMode: 'pattern', outAngle: 110,
         distance: 22, inFrames: 6, outFrames: 5, overshoot: 4, stagger: 1, shutter: 180,
-        scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: ''
+        scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: '', accent: ''
     };
     const IN_MODES = ['pattern', 'fixed'];
     const OUT_MODES = ['pattern', 'fixed', 'back', 'through'];
@@ -313,7 +384,8 @@
             y: num(s.y, 0, 100, D.y),
             spacing: num(s.spacing, -15, 50, D.spacing),
             glow: isHex(s.glow) ? s.glow : '',
-            bar: isHex(s.bar) ? s.bar : ''
+            bar: isHex(s.bar) ? s.bar : '',
+            accent: isHex(s.accent) ? s.accent : ''
         };
     }
 
@@ -345,7 +417,7 @@
         const W = opts.width || DW;
         const H = opts.height || DH;
         const fit = (Math.min(W / DW, H / DH) * s.scale) / 100;
-        const ms = words.map((w, i) => Object.assign({ chars: [...String(w.text)].length }, opts.measure ? opts.measure(w, i) : estimate(w.text, '', s.spacing)));
+        const ms = words.map((w, i) => Object.assign({ chars: [...String(w.text)].length, text: String(w.text) }, opts.measure ? opts.measure(w, i) : estimate(w.text, '', s.spacing)));
         let pattern = PATTERNS[s.pattern];
         // More words than the pattern holds (the phrase rules allow longer captions): two lines.
         if (ms.length > pattern.maxWords) pattern = PATTERNS.line;
@@ -368,8 +440,10 @@
             }
             const into = s.inMode === 'fixed' ? s.inAngle : sl.in;
             const out = { fixed: s.outAngle, back: into, through: into + 180 }[s.outMode];
+            // A pattern's accent word takes the accent colour, unless painted with the brush.
+            const emph = w.emph || (sl.accent && s.accent ? { color: s.accent } : null);
             return {
-                text: w.text, emph: w.emph || null, px, width: m.w1 * px, l: m.l1 * px, cx, cy,
+                text: w.text, emph, px, width: m.w1 * px, l: m.l1 * px, cx, cy,
                 asc: m.asc1 * px, desc: m.desc1 * px, fasc: m.fasc1 * px, fdesc: m.fdesc1 * px,
                 in: wrap(into), out: wrap(out == null ? sl.out : out), tilt: sl.tilt || 0,
                 dist: (s.distance / 100) * DW * fit, lead: sl.lead != null && sl.lead < i ? sl.lead : i

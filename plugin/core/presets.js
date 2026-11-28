@@ -36,12 +36,12 @@
         outMode: oneOf(...whip.OUT_MODES), outAngle: isNum(0, 359), distance: isNum(0, 200),
         inFrames: isNum(1, 30, true), outFrames: isNum(1, 30, true), overshoot: isNum(0, 50), stagger: isNum(0, 10, true),
         shutter: isNum(0, 360), scale: isNum(30, 200), x: isNum(0, 100), y: isNum(0, 100), spacing: isNum(-15, 50),
-        glow: isHexOrNone, bar: isHexOrNone
+        glow: isHexOrNone, bar: isHexOrNone, accent: isHexOrNone
     };
     const isWhip = (v) => isPlain(v) && Object.entries(v).every(([k, x]) => Object.prototype.hasOwnProperty.call(WHIP, k) && WHIP[k](x));
     const SCHEMA = {
         rules: { maxWords: isNum(1, 8, true), maxChars: isNum(6, 50, true), lines: oneOf(1, 2), sentenceBreak: isBool, pauseBreak: isBool, pauseSeconds: isNum(0.1, 3), perLine: isBool },
-        brush: { color: isHex, size: isNum(0.5, 3), font: isStr(100), fontStyle: isStr(100) },
+        brush: { color: isHex, size: isNum(0.5, 3), font: isStr(100), fontStyle: isStr(100), figures: isBool },
         look: {
             size: isNum(30, 200), x: isNum(0, 100), y: isNum(0, 100), font: isStr(100), fontStyle: isStr(100), color: isHexOrNone,
             caseMode: oneOf('as', 'upper', 'lower'),
@@ -54,6 +54,8 @@
             // Motion: fade (frames, rest opacity %) and letters drifting apart (start %, speed % a second).
             fade: { on: isBool, in: isNum(0, 60, true), out: isNum(0, 60, true), rest: isNum(10, 100) },
             tracking: { on: isBool, from: isNum(50, 100), speed: isNum(1, 30) },
+            // The hook: the first caption bigger, its key word in colour or another font.
+            hook: { on: isBool, size: isNum(1, 2.5), color: isHex, font: isStr(100), fontStyle: isStr(100) },
             // Whip: where its words go and how they whip in and out.
             whip: isWhip
         }

@@ -81,7 +81,28 @@
 
     // ------------------------------------------------------------ persistence
 
+    // The settings are global (the last look used, what a new timeline starts with), and each
+    // timeline keeps its own look too (owner, 2026-11-28): every save stores the look in the
+    // timeline's data, never while that data is still loading (it would land on the wrong one).
     function saveSettings() {
+        call('saveSettings', S.settings).catch((e) => flash(e.message, true));
+        if (S.key && !S.loadingData) {
+            S.data.look = JSON.parse(lookSnapshot());
+            saveDataSoon();
+        }
+    }
+
+    // A timeline's own look ({ look, style, rules, brush, preset }, from lookSnapshot), applied
+    // when it opens. The safe-zone mask stays the panel's.
+    function applyTimelineLook(snap) {
+        if (!snap || !snap.look || !snap.style) return;
+        const L = look();
+        const guide = L.guide;
+        for (const k of Object.keys(L)) delete L[k];
+        Object.assign(L, JSON.parse(JSON.stringify(snap.look)), guide === undefined ? {} : { guide });
+        Object.assign(S.settings, JSON.parse(JSON.stringify({ style: snap.style, rules: snap.rules || S.settings.rules, brush: snap.brush || S.settings.brush })));
+        if (snap.preset) S.settings.preset = snap.preset;
+        else delete S.settings.preset;
         call('saveSettings', S.settings).catch((e) => flash(e.message, true));
     }
 
@@ -89,6 +110,104 @@
         if (!S.key) return;
         const [pid, tid] = S.key.split('|');
         call('saveTimelineData', pid, tid, S.data).catch((e) => flash(e.message, true));
+    }
+
+    // ------------------------------------------------------------ duplicated timelines
+    // Resolve gives a duplicated timeline a new id, and Cap-o-matic keeps its data per id, so a copy
+    // opens empty (owner, 2026-11-28: the spelling fixes stayed with the original). The project's
+    // other timelines with saved data are ranked (core/copies.js): the likeliest original is offered
+    // on every screen, and Transcribe → Another timeline lists them all.
+
+    // offer: also pick the one to offer (on opening the timeline only, so a dismissed offer stays away).
+    async function loadCopySources(offerIt) {
+        if (!api.copySources || !S.key) return;
+        const key = S.key;
+        const [pid, tid] = key.split('|');
+        let list = [];
+        let offer = null;
+        try {
+            const res = await call('copySources', pid, tid);
+            if (res && res.current) {
+                list = Core.copies.rank(res.current, res.others);
+                offer = Core.copies.likelyOriginal(list);
+            }
+        } catch (e) {
+            // Resolve busy or gone: the list just stays empty; Another timeline can ask again.
+        }
+        if (S.key !== key) return;
+        S.copySources = list;
+        if (offerIt) S.copyOffer = !S.data.transcript && !S.data.captions.length ? offer : null;
+        render();
+    }
+
+    // Takes the transcript, captions and rules saved for another timeline of the project. Replacing
+    // this timeline's own takes a second click.
+    async function copyFrom(src) {
+        if (!S.key || !src) return;
+        if ((S.data.transcript || S.data.captions.length) && S.confirmCopy !== src.id) {
+            S.confirmCopy = src.id;
+            flash(t('cp.replaceWarn', { name: src.name }), true);
+            renderScreen();
+            return;
+        }
+        S.confirmCopy = null;
+        const [pid] = S.key.split('|');
+        try {
+            const data = await call('timelineData', pid, src.id);
+            if (!data) throw new Error(t('cp.gone', { name: src.name }));
+            S.data = Object.assign(EMPTY_DATA(), Core.copies.carryOver(data, src));
+            // Its look too; an original saved before 0.2.19 has none, so this one keeps its own.
+            if (S.data.look) applyTimelineLook(S.data.look);
+            else S.data.look = JSON.parse(lookSnapshot());
+            lookHist.past = [];
+            lookHist.future = [];
+            S.hist = { past: [], future: [] };
+            S.sel = -1;
+            S.playIdx = -1;
+            S.pvIdx = null;
+            S.existing = null;
+            S.copyOffer = null;
+            saveData();
+            go(S.data.captions.length ? 'edit' : 'transcribe');
+            flash(t('cp.done', { name: src.name, n: S.data.captions.length }));
+        } catch (e) {
+            flash(e.message, true);
+        }
+    }
+
+    // "Looks like a copy of …": shown at the top of every working screen until used or dismissed.
+    function copyOfferNote() {
+        const o = S.copyOffer;
+        if (!o || S.data.transcript || S.data.captions.length || S.screen === 'settings' || S.screen === 'presets') return null;
+        return h('div', { class: 'copy-offer' }, note([
+            h('span', null, t(o.sameAudio ? 'cp.offer' : 'cp.offerMoved', { name: o.name, words: o.words, captions: o.captions })), ' ',
+            h('button', { type: 'button', class: 'btn small primary', onclick: () => copyFrom(o) }, t('cp.use')), ' ',
+            h('button', { type: 'button', class: 'linklike', onclick: () => {
+                S.copyOffer = null;
+                renderScreen();
+            } }, t('cp.dismiss'))
+        ]));
+    }
+
+    // Transcribe → Another timeline: every timeline of the project with saved data, likeliest first.
+    function viewCopySource() {
+        if (S.copySources === undefined) {
+            S.copySources = null;
+            setTimeout(() => loadCopySources(false), 0);
+        }
+        if (!Array.isArray(S.copySources)) return h('div', { class: 'pad' }, h('div', { class: 'busy' }, h('span', { class: 'spinner' })));
+        if (!S.copySources.length) return note(t('cp.none'));
+        const when = (ms) => (ms ? new Date(ms).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '');
+        return h('div', null,
+            note(t('cp.hint')),
+            h('div', { class: 'copy-list' }, S.copySources.map((o) => h('div', { class: 'copy-row' },
+                h('div', { class: 'copy-info' },
+                    h('strong', null, o.name),
+                    h('span', { class: 'meta' }, t('cp.meta', { words: o.words, captions: o.captions, when: when(o.savedAt) })),
+                    h('span', { class: 'meta' + (o.sameAudio ? ' ok' : '') }, t(o.sameAudio ? 'cp.sameAudio' : 'cp.otherAudio'))),
+                h('button', { type: 'button', class: 'btn small' + (S.confirmCopy === o.id ? ' primary' : ''), onclick: () => copyFrom(o) },
+                    S.confirmCopy === o.id ? t('cp.useConfirm') : t('cp.use'))))),
+            transcriptSummary());
     }
 
     async function loadTimelineData() {
@@ -101,14 +220,29 @@
         S.tracks = undefined;
         S.pvIdx = null;
         S.modStyle = null;
+        S.copySources = undefined;
+        S.copyOffer = null;
+        S.confirmCopy = null;
+        // Look undo and Live in viewer belong to the timeline that was open.
+        lookHist.past = [];
+        lookHist.future = [];
+        S.live = false;
         if (!S.key) return;
         const [pid, tid] = S.key.split('|');
+        S.loadingData = true;
         try {
             const saved = await call('timelineData', pid, tid);
             if (saved) S.data = Object.assign(EMPTY_DATA(), saved);
         } catch (e) {
             flash(e.message, true);
+        } finally {
+            S.loadingData = false;
         }
+        // Its own look, if it has one; else it keeps the last one used, saved with it on the next change.
+        if (S.data.look) applyTimelineLook(S.data.look);
+        else S.data.look = JSON.parse(lookSnapshot());
+        // Nothing saved here: maybe a duplicated timeline (a new id in Resolve). Look for its original.
+        if (!S.data.transcript && !S.data.captions.length) setTimeout(() => loadCopySources(true), 0);
         if (!S.data.transcript) {
             try {
                 S.existing = await call('existingTranscription');
@@ -399,7 +533,8 @@
         pvTimers = [];
         const screen = $('screen');
         const top = screen.scrollTop;
-        screen.replaceChildren(views[S.screen]());
+        const offer = copyOfferNote();
+        screen.replaceChildren(...(offer ? [offer] : []), views[S.screen]());
         screen.scrollTop = top;
         screen.classList.toggle('scrolled', screen.scrollTop > 0);
     }
@@ -748,14 +883,16 @@
         if (!tl) return h('div', { class: 'empty' }, h('strong', null, S.connected === false ? t('conn.bad') : ''), t('err.noTimeline'));
         const parts = [
             section(t('tr.source')),
-            h('div', { class: 'pad' }, seg([['audio', t('tr.audio')], ['track', t('tr.track')], ['srt', t('tr.srt')]], S.source, (v) => {
+            h('div', { class: 'pad' }, seg([['audio', t('tr.audio')], ['track', t('tr.track')], ['srt', t('tr.srt')], ['copy', t('tr.copy')]], S.source, (v) => {
                 S.source = v;
+                if (v === 'copy') S.copySources = undefined; // read again: other timelines may have changed
                 renderScreen();
             }, t('tr.source')))
         ];
 
         if (S.source === 'audio') parts.push(viewAudioSource(tl));
         else if (S.source === 'track') parts.push(viewTrackSource(tl));
+        else if (S.source === 'copy') parts.push(viewCopySource());
         else parts.push(viewSrtSource());
 
         parts.push(viewRules());
@@ -899,6 +1036,8 @@
         S.sel = -1;
         S.playIdx = -1;
         S.data.captions = buildCaptions(list);
+        // "Dato": the brush paints every figure (price, m², rooms) as the captions are built.
+        if (brush().figures) S.data.captions = Core.edit.paintFigures(S.data.captions, brush());
         S.data.rules = Object.assign({}, S.settings.rules);
         S.data.builtAt = new Date().toISOString();
         saveData();
@@ -1191,19 +1330,44 @@
             saveSettings();
             renderScreen();
         };
-        const custom = h('input', { type: 'color', class: 'swatch-custom', value: b.color.length === 7 ? b.color : '#ffd93b', 'aria-label': t('ed.customColor'), title: t('ed.customColor'), onchange: (e) => set({ color: e.target.value.toUpperCase() }) });
+        // The same swatches as Deliver's colours, with the screen picker: the colour input's own
+        // eyedropper only reaches the panel's window (owner, 2026-11-28: the brush still had only that).
         return h('div', { class: 'brush' },
             h('p', { class: 'hint', style: 'margin:0' }, t('ed.hintEmph')),
             h('div', { class: 'row', style: 'padding:0' }, h('span', { class: 'lbl' }, t('ed.color')),
-                h('div', { class: 'swatches', role: 'group', 'aria-label': t('ed.color') },
-                    EMPH_COLORS.map((c) => h('button', {
-                        type: 'button', class: 'swatch' + (b.color === c ? ' on' : ''), style: `background:${c}`,
-                        'aria-label': c, 'aria-pressed': String(b.color === c), onclick: () => set({ color: c })
-                    })), custom)),
+                colorSwatches(EMPH_COLORS, b.color, (c) => set({ color: c }), t('ed.color'))),
             h('div', { class: 'row', style: 'padding:0' }, h('span', { class: 'lbl' }, t('ed.size')),
                 seg([[1, '100%'], [1.15, '115%'], [1.3, '130%']], b.size, (v) => set({ size: v }), t('ed.size'))),
             h('div', { class: 'row', style: 'padding:0' }, h('label', { class: 'lbl', for: 'brushFont' }, t('ed.font')),
-                select('brushFont', fontChoices(b.font, t('ed.sameFont')), b.font || '', (v) => set({ font: v, fontStyle: v ? fontStyleFor(v) : '' }))));
+                select('brushFont', fontChoices(b.font, t('ed.sameFont')), b.font || '', (v) => set({ font: v, fontStyle: v ? fontStyleFor(v) : '' }))),
+            // "Dato": numbers with their currency and units (edit.paintFigures), now or on every build.
+            h('div', { class: 'prune-actions' },
+                h('button', { type: 'button', class: 'btn small', title: t('ed.figuresTitle'), onclick: () => {
+                    const next = Core.edit.paintFigures(S.data.captions, b);
+                    if (next === S.data.captions) flash(t('ed.figuresNone'));
+                    else commit(next);
+                } }, t('ed.figures')),
+                checkbox('brushFigures', t('ed.figuresAuto'), !!b.figures, (v) => set({ figures: v }))));
+    }
+
+    // The closing call to action (edit.setCta): the editor's text as a last caption; again to change
+    // it, empty to take it away.
+    function ctaRow() {
+        const cur = S.data.captions.find((c) => c.cta);
+        const apply = () => commit(Core.edit.setCta(S.data.captions, input.value, { fps: fps(), brush: brush(), rules: S.settings.rules }));
+        const input = h('input', {
+            class: 'field', type: 'text', placeholder: t('ed.ctaHint'), 'aria-label': t('ed.cta'),
+            value: cur ? cur.words.map((w) => w.text).join(' ') : '',
+            onkeydown: (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    apply();
+                }
+            }
+        });
+        return h('div', { class: 'sp-type', style: 'margin:0 14px 8px' },
+            h('span', { class: 'lbl' }, t('ed.cta')), input,
+            h('button', { type: 'button', class: 'btn small', title: t('ed.ctaTitle'), onclick: apply }, cur ? t('ed.ctaUpdate') : t('ed.ctaAdd')));
     }
 
     function viewEdit() {
@@ -1222,8 +1386,10 @@
         else if (mode === 'break') panel = h('p', { class: 'hint' }, t('ed.hintBreakMode'));
         else if (mode === 'prune') panel = prunePanel(caps);
         else {
-            panel = h('p', { class: 'hint' }, t('ed.hintGroup'),
-                S.settings.rules.lines === 2 || caps.some((c) => c.lineBreak != null) ? [' ', t('ed.hintBreak')] : null);
+            panel = h('div', null,
+                h('p', { class: 'hint' }, t('ed.hintGroup'),
+                    S.settings.rules.lines === 2 || caps.some((c) => c.lineBreak != null) ? [' ', t('ed.hintBreak')] : null),
+                ctaRow());
         }
         // Everything above the captions stays put (every mode); only the caption list scrolls.
         const top = h('div', { class: 'ed-sticky' },
@@ -1351,6 +1517,8 @@
         // starting that much tight so they pass normal spacing about a second in.
         fade: { on: false, in: 4, out: 4, rest: 100 },
         tracking: { on: false, from: 88, speed: 12 },
+        // The hook (edit.hookCaption): the first caption bigger, its key word in colour or another font.
+        hook: { on: false, size: 1.35, color: '#FFD93B', font: '', fontStyle: '' },
         // Whip (core/whip.js): its pattern, which way the words whip, how far and fast, motion
         // blur, the pattern's size and place, letter spacing, glow and underline.
         whip: Object.assign({}, Core.whip.DEFAULTS)
@@ -1782,7 +1950,10 @@
 
     // A caption as Deliver sends it with Whip: with its index (some patterns change from caption to
     // caption) and the metrics of its kept words, so the comp places them where the preview does.
+    // Every caption Deliver, Modify, Test and Live send goes through here, so the hook (the first
+    // caption) is applied here too, before Whip measures its words.
     function whipCaption(c, index) {
+        c = hooked(c, index);
         if (!isWhip()) return c;
         const L = look();
         return Object.assign({}, c, { whip: { index, metrics: whipWords(c, L).map((w) => whipMetrics(w, L)) } });
@@ -2053,7 +2224,7 @@
     // word is in while it's dragged. With reduced motion, that frame only.
     function whipPreview(W, H, fw, fh, portrait, L) {
         const i = S.pvIdx;
-        const c = S.data.captions[i];
+        const c = hooked(S.data.captions[i], i);
         const clip = finalClips()[i] || { start: 0, end: 1 };
         const words = whipWords(c, L);
         const placed = whipLayout(words, i, L, W, H);
@@ -2331,7 +2502,7 @@
         // Sized like Text+: by the font's line height, so fonts with tall metrics come out smaller.
         const baseLine = own ? lineOf(L.font, ownStyle) : lineOf('Montserrat', 'ExtraBold');
         const capPx = (Core.fonts.LINE_PER_SIZE * (L.size / 1000) * fw) / baseLine;
-        const c = S.data.captions[S.pvIdx];
+        const c = hooked(S.data.captions[S.pvIdx], S.pvIdx);
         const words = [];
         let lineBreak = null;
         (c ? c.words : []).forEach((w, i) => {
@@ -2486,8 +2657,55 @@
                 slider('shAngle', t('de.angle'), 0, 359, 1, L.shadow.angle, (v) => livePreview({ shadow: Object.assign(L.shadow, { angle: v }) }), saveSettings),
                 slider('shSoftness', t('de.softness'), 0, 40, 1, L.shadow.softness, (v) => livePreview({ shadow: Object.assign(L.shadow, { softness: v }) }), saveSettings)
             ] : null,
-            motionSettings(L, ref)
+            motionSettings(L, ref),
+            hookSettings(L)
         ];
+    }
+
+    // The first caption as the hook (edit.hookCaption), with any style, bin templates included.
+    const HOOK_COLORS = ['#FFD93B', '#FF3EA5', '#2EE86B', '#6FB7FF', '#FFFFFF'];
+    function hookSettings(L) {
+        const k = L.hook;
+        const set = (patch) => setLook({ hook: Object.assign({}, k, patch) });
+        return [
+            resetSection(t('de.hook'), ['hook']),
+            checkbox('hookOn', t('de.hookOn'), k.on, (v) => set({ on: v })),
+            k.on ? [
+                h('p', { class: 'hint', style: 'margin-top:2px' }, t('de.hookHint')),
+                slider('hookSize', t('de.hookSize'), 100, 200, 5, Math.round(k.size * 100), (v) => livePreview({ hook: Object.assign(k, { size: v / 100 }) }), saveSettings, '%'),
+                h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.hookColor')),
+                    colorSwatches(HOOK_COLORS, k.color, (col) => set({ color: col }), t('de.hookColor'), false)),
+                h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'hookFont' }, t('de.hookFont')),
+                    select('hookFont', fontChoices(k.font, t('ed.sameFont')), k.font || '', (v) => set({ font: v, fontStyle: v ? fontStyleFor(v) : '' })))
+            ] : null
+        ];
+    }
+
+    // The caption as Deliver, Test, Live and the preview show it: the first one is the hook when on.
+    function hooked(c, index) {
+        const k = look().hook;
+        if (index !== 0 || !k || !k.on || !c) return c;
+        return Core.edit.hookCaption(c, Object.assign({}, k, { size: Math.min(k.size, hookRoom(c)) }));
+    }
+
+    // How much the hook may grow the caption and still fit 86 % of the frame (the room the built-ins
+    // are sized for; crash lab 2026-11-28: a 4-word caption at 150 % ran off both sides). Measured
+    // like the drift; Whip and bin templates size themselves, so they get the whole hook.
+    const HOOK_ROOM = 0.86;
+    function hookRoom(c) {
+        const L = look();
+        if (styleRef().source !== 'pack' || isWhip()) return Infinity;
+        const family = L.font || 'Montserrat';
+        const style = L.font ? fontStyleFor(L.font, L.fontStyle) : 'ExtraBold';
+        const em = (Core.fonts.LINE_PER_SIZE * L.size / 1000) / lineOf(family, style);
+        const ctx = measureCtx || (measureCtx = document.createElement('canvas').getContext('2d'));
+        ctx.font = `${Core.fonts.isItalic(style) ? 'italic ' : ''}${Core.fonts.cssWeight(style)} 100px '${family}', sans-serif`;
+        let widest = 0;
+        for (const line of Core.phrases.lines(c)) {
+            const text = Core.textfx.apply(line, L.caseMode, L.strip);
+            if (text) widest = Math.max(widest, (ctx.measureText(text).width / 100) * em);
+        }
+        return widest > 0 ? Math.max(1, HOOK_ROOM / widest) : Infinity;
     }
 
     // Fade and tracking, built into the starter styles' comps (a bin template keeps its own motion).
@@ -2626,6 +2844,9 @@
                 colorSwatches(GLOW_COLORS, w.glow, (col) => set({ glow: col }), t('whip.glow'), true, t('whip.none'))),
             h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('whip.bar')),
                 colorSwatches(BAR_COLORS, w.bar, (col) => set({ bar: col }), t('whip.bar'), true, t('whip.none'))),
+            // Only Hierarchy marks an accent word (its longest key word).
+            w.pattern === 'tiers' ? h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('whip.accent')),
+                colorSwatches(BAR_COLORS, w.accent, (col) => set({ accent: col }), t('whip.accent'), true, t('whip.none'))) : null,
             api.whipPositions ? [
                 h('p', { class: 'hint', style: 'margin:10px 14px 6px' }, t('whip.moveHint')),
                 h('div', { class: 'pad stack' },
