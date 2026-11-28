@@ -15,5 +15,6 @@ Downloaded 2026-10-13.
 | Poppins | Poppins-Bold.ttf | Poppins / Bold | Poppins Bold | github.com/google/fonts, `ofl/poppins` |
 | Space Mono | SpaceMono-Bold.ttf | Space Mono / Bold | Space Mono Bold | github.com/google/fonts, `ofl/spacemono` |
 | TikTok Sans | TikTokSans36pt-SemiBold.ttf (the display cut, family "TikTok Sans") | TikTok Sans / SemiBold | TikTok Sans SemiBold | github.com/tiktok/TikTokSans, release v4.000 (`fonts/ttf`) |
+| DM Serif Display | DMSerifDisplay-Regular.ttf, DMSerifDisplay-Italic.ttf | DM Serif Display / Regular, Italic | DM Serif Display Regular, DM Serif Display Italic | github.com/google/fonts, `ofl/dmserifdisplay` (downloaded 2026-11-28, owner's go, for Revista) |
 
 Left out on purpose: Komika Axis and The Bold Font (licenses unclear, not OFL), TT Fors (commercial).

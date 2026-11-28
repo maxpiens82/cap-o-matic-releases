@@ -113,6 +113,9 @@
     // counts as speech, so the time it took isn't read as a pause, and a sentence it ends still
     // ends there; it stays with the caption it was spoken in or after.
     function regroup(caps, rules, fps) {
+        // The closing call to action stays as it is, last.
+        const ctas = caps.filter((c) => c.cta);
+        if (ctas.length) return regroup(caps.filter((c) => !c.cta), rules, fps).concat(ctas);
         const kept = [];
         const pruned = [];
         for (const c of caps) {
@@ -284,8 +287,120 @@
         if (!c || !c.words[wi]) return caps;
         const w = c.words[wi];
         const emph = sameEmph(w.emph, brush) ? null : Object.assign({}, brush);
+        if (emph) delete emph.figures; // a brush setting, not part of the word's look
         const words = c.words.map((x, k) => (k === wi ? Object.assign({}, x, { emph }) : x));
         return replaceAt(caps, ci, Object.assign({}, c, { words }));
+    }
+
+    // ------------------------------------------------------------ figures ("Dato")
+    // Numbers are the hero of a real-estate reel ("Over 2 Acres", research 2026-11-28): a word with a
+    // digit is a figure, and so are the currency just before it ("USD 250.000", "$ 90") and up to two
+    // magnitude or unit words just after it ("250 mil dólares", "120 m²", "3 ambientes").
+    const plain = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9$%²]/g, '');
+    const CURRENCY = new Set(['usd', 'us$', 'u$s', 'uss', '$', 'ars', 'eur', 'euros', 'dolares', 'pesos']);
+    const UNITS = new Set(['mil', 'millon', 'millones', 'k', 'm', 'm2', 'm²', 'mts', 'mt', 'metros', 'metro', 'cuadrados', 'ha', 'hectareas', 'acres', 'acre',
+        'ambientes', 'ambiente', 'dormitorios', 'dormitorio', 'habitaciones', 'habitacion', 'banos', 'bano', 'cuartos', 'cocheras', 'cochera', 'pisos', 'piso',
+        'anos', 'dolares', 'usd', 'pesos', 'euros', '%', 'porciento', 'sqft', 'ft', 'feet', 'square', 'bedrooms', 'bedroom', 'beds', 'bed', 'bathrooms', 'baths',
+        'bath', 'million', 'thousand', 'dollars', 'years', 'percent', 'minutos', 'cuadras']);
+    const hasDigit = (s) => /\d/.test(String(s || ''));
+
+    // Flags, one per word of the list, for the words that are part of a figure.
+    function figureFlags(words) {
+        const flags = words.map((w) => hasDigit(w.text));
+        words.forEach((w, i) => {
+            if (!hasDigit(w.text)) return;
+            if (i > 0 && CURRENCY.has(plain(words[i - 1].text))) flags[i - 1] = true;
+            for (let k = i + 1; k <= i + 2 && k < words.length; k++) {
+                if (hasDigit(words[k].text) || !UNITS.has(plain(words[k].text))) break;
+                flags[k] = true;
+            }
+        });
+        return flags;
+    }
+
+    // Paints every figure with the brush (its colour, size and font), leaving words already painted
+    // as they are. Unchanged: the same list.
+    function paintFigures(caps, brush) {
+        if (!brush || !brush.color) return caps;
+        let changed = false;
+        const out = caps.map((c) => {
+            const flags = figureFlags(c.words);
+            if (!flags.some((f, k) => f && !c.words[k].emph)) return c;
+            changed = true;
+            const emph = { color: brush.color, size: brush.size || 1, font: brush.font || '', fontStyle: brush.fontStyle || '' };
+            return Object.assign({}, c, { words: c.words.map((w, k) => (flags[k] && !w.emph ? Object.assign({}, w, { emph: Object.assign({}, emph) }) : w)) });
+        });
+        return changed ? out : caps;
+    }
+
+    // ------------------------------------------------------------ the hook ("Gancho")
+    // The first caption is the hook that keeps the viewer (research 2026-11-28): bigger, its key
+    // word (the longest) in colour and, if set, another font. hook: { on, size, color, font,
+    // fontStyle }. Painted words keep their colour and font and grow too. Not stored: Deliver, Test,
+    // Live and the preview apply it to the first caption as they go.
+    function hookCaption(caption, hook) {
+        if (!caption || !hook || !hook.on || !caption.words.length) return caption;
+        const size = Math.min(2.5, Math.max(1, Number(hook.size) || 1));
+        let key = 0;
+        caption.words.forEach((w, i) => {
+            if ([...String(w.text)].length > [...String(caption.words[key].text)].length) key = i;
+        });
+        return Object.assign({}, caption, {
+            words: caption.words.map((w, i) => {
+                const e = Object.assign({}, w.emph || {});
+                e.size = (e.size || 1) * size;
+                if (i === key) {
+                    if (!e.color && hook.color) e.color = hook.color;
+                    if (!e.font && hook.font) {
+                        e.font = hook.font;
+                        e.fontStyle = hook.fontStyle || '';
+                    }
+                }
+                return Object.assign({}, w, { emph: e });
+            })
+        });
+    }
+
+    // ------------------------------------------------------------ the closing call to action
+    // An on-screen ask beat a spoken one in the research (2026-11-28): a caption of the editor's own
+    // text after the last one ("Escribime CASA por DM"), marked `cta` so the transcript and the
+    // regrouping leave it alone. Its words share its time by length; its longest word is painted
+    // with the brush. Again: the text replaced; empty text: removed. opts: { fps, brush, seconds }.
+    function setCta(caps, text, opts) {
+        const o = opts || {};
+        const rest = caps.filter((c) => !c.cta);
+        const parts = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+        if (!parts.length) return rest.length === caps.length ? caps : rest;
+        const fps = o.fps || 30;
+        const last = rest.length ? rest[rest.length - 1] : null;
+        const start = last ? phrases.end(last) + Math.round(fps / 5) : 0;
+        const span = Math.max(Math.round((o.seconds || 2.5) * fps), parts.length * Math.round(fps / 3));
+        const total = parts.reduce((n, t) => n + t.length + 1, 0);
+        let acc = 0;
+        const words = parts.map((t) => {
+            const s = start + Math.round((acc / total) * span);
+            acc += t.length + 1;
+            return { text: t, start: s, end: Math.max(s + 1, start + Math.round((acc / total) * span)) };
+        });
+        const b = o.brush;
+        if (b && b.color) {
+            const key = words.reduce((k, w, i) => ([...w.text].length > [...words[k].text].length ? i : k), 0);
+            words[key].emph = { color: b.color, size: b.size || 1, font: b.font || '', fontStyle: b.fontStyle || '' };
+        }
+        // Longer than a line of the phrase rules allows: two lines, split where they come out closest
+        // (crash lab 2026-11-28: "Escribime CASA por DM" ran off the frame on one line).
+        const r = o.rules || {};
+        const maxChars = r.maxChars || 20;
+        const maxWords = r.maxWords || 4;
+        let lineBreak = phrases.bestLineBreak(words, maxChars, maxWords);
+        const len = (ws) => ws.reduce((n, w) => n + w.text.length, 0) + Math.max(0, ws.length - 1);
+        if (lineBreak == null && words.length > 1 && (len(words) > maxChars || words.length > maxWords)) {
+            lineBreak = 1;
+            for (let k = 2; k < words.length; k++) {
+                if (Math.abs(len(words.slice(0, k)) - len(words.slice(k))) < Math.abs(len(words.slice(0, lineBreak)) - len(words.slice(lineBreak)))) lineBreak = k;
+            }
+        }
+        return rest.concat([{ words, lineBreak, nudgeStart: 0, nudgeEnd: 0, cta: true }]);
     }
 
     // Moves the line break to sit before word k; the same k again (or null) removes it.
@@ -329,7 +444,8 @@
     // captions' time (another In/Out range) stay as they were. Unchanged: the same list.
     function toTranscript(words, caps) {
         const fixed = [];
-        for (const c of caps) fixed.push(...c.words, ...(c.pruned || []));
+        // The closing call to action is the editor's text, not speech.
+        for (const c of caps) if (!c.cta) fixed.push(...c.words, ...(c.pruned || []));
         if (!fixed.length || !Array.isArray(words)) return words;
         fixed.sort(byStart);
         const from = fixed[0].start;
@@ -358,6 +474,6 @@
 
     return {
         split, merge, setText, paint, setLineBreak, nudge, resetNudge, captionAt, sameEmph, replaceWord, clearSpell, applySpell,
-        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript
+        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript, figureFlags, paintFigures, hookCaption, setCta
     };
 });
