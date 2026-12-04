@@ -38,7 +38,6 @@
         pvIdx: null,
         tracks: undefined,
         families: undefined,
-        modTrack: null,
         modStyle: null,
         progress: null,
         guideArmed: false,
@@ -199,7 +198,6 @@
         if (!S.copySources.length) return note(t('cp.none'));
         const when = (ms) => (ms ? new Date(ms).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '');
         return h('div', null,
-            note(t('cp.hint')),
             h('div', { class: 'copy-list' }, S.copySources.map((o) => h('div', { class: 'copy-row' },
                 h('div', { class: 'copy-info' },
                     h('strong', null, o.name),
@@ -233,6 +231,8 @@
         try {
             const saved = await call('timelineData', pid, tid);
             if (saved) S.data = Object.assign(EMPTY_DATA(), saved);
+            // Its test captions, known again after a restart (resolve.js rememberTests).
+            if (Array.isArray(S.data.testIds) && S.data.testIds.length) call('rememberTests', S.data.testIds).catch(() => {});
         } catch (e) {
             flash(e.message, true);
         } finally {
@@ -252,8 +252,13 @@
         }
     }
 
+    // quiet: the window got focus. Nothing changed in Resolve, nothing is drawn again: the redraw
+    // came while the click that focused the window was still held, replaced the field under it,
+    // and dragging to select letters selected the whole panel instead (owner, 2026-12-02, Edit →
+    // Spelling). A change is drawn once the mouse button is up.
     async function refresh(quiet) {
         if (S.busy) return;
+        const was = quiet && S.connected === true ? JSON.stringify(S.ctx) : null;
         if (!quiet) {
             S.connected = null;
             renderHeader();
@@ -262,6 +267,7 @@
             S.ctx = await call('context');
             S.connected = true;
             S.error = null;
+            if (S.ctx.project && typeof S.ctx.project.renderCache === 'string') S.cacheOff = S.ctx.project.renderCache === 'none';
             const tl = S.ctx.timeline;
             const key = tl && S.ctx.project ? `${S.ctx.project.id}|${tl.id}` : null;
             if (key !== S.key) {
@@ -273,9 +279,27 @@
             S.connected = false;
             S.error = e.message;
         }
-        render();
+        if (was == null || !S.connected || JSON.stringify(S.ctx) !== was) afterPointer(render);
         // Follows timeline switches and keeps the guide as long as the timeline.
         syncGuide(false);
+    }
+
+    // Runs fn now, or once the mouse button held down on the panel is released (after that
+    // click's own handlers), so a redraw never pulls the element out from under a click or drag.
+    let pointerHeld = false;
+    let afterRelease = null;
+    document.addEventListener('pointerdown', () => (pointerHeld = true), true);
+    for (const type of ['pointerup', 'pointercancel']) {
+        document.addEventListener(type, () => {
+            pointerHeld = false;
+            const fn = afterRelease;
+            afterRelease = null;
+            if (fn) setTimeout(fn, 0);
+        }, true);
+    }
+    function afterPointer(fn) {
+        if (pointerHeld) afterRelease = fn;
+        else fn();
     }
 
     // ------------------------------------------------------------ small widgets
@@ -416,8 +440,16 @@
             extra || null);
     }
 
-    function section(text) {
-        return h('h2', { class: 'section' }, text);
+    // A heading; `explain` adds its tip (below).
+    function section(text, explain) {
+        return h('h2', { class: 'section' }, text, explain ? tip(explain) : null);
+    }
+
+    // An explanation that shows only when the pointer rests on its small "i" (owner, 2026-12-04:
+    // the panel's room is for its settings, explanations go in pop-ups). The system tooltip: it waits
+    // for the pointer to rest, and is never cut off by the panel's edges or scrolling.
+    function tip(text) {
+        return h('span', { class: 'tip', role: 'note', 'aria-label': text, title: text }, 'i');
     }
 
     function note(content, kind) {
@@ -442,6 +474,7 @@
         pin.setAttribute('aria-label', pin.title);
         pin.setAttribute('aria-pressed', String(onTop));
         if (!pin.firstChild) pin.appendChild(icon('pin', 16));
+        renderHeaderToggles();
         // A newer version (found when the panel opened, or by Check for updates), until it's installed.
         const u = S.upd || {};
         const newer = u.state === 'checked' && u.info && u.info.newer ? u.info.latest : null;
@@ -456,6 +489,51 @@
                 if (block) block.scrollIntoView({ block: 'center' });
             };
         }
+    }
+
+    // Light editing and the render cache, beside the pin (owner, 2026-12-04: always in sight, without
+    // taking the settings' room). Both are about Whip, so they show with Whip as the style (or light
+    // editing while it's on); the cache only once the project's setting is known.
+    function renderHeaderToggles() {
+        const busy = !!S.busy || !S.connected;
+        const light = $('lightBtn');
+        const on = lightEditing();
+        light.hidden = !(S.settings.lightEdit === true || isWhip());
+        light.className = 'pin' + (on ? ' on' : '');
+        light.title = on ? t('hd.lightOn') : t('hd.lightOff');
+        light.setAttribute('aria-label', light.title);
+        light.setAttribute('aria-pressed', String(on));
+        light.disabled = busy;
+        light.onclick = () => (on ? makeFinal() : lightOn());
+        if (!light.firstChild) light.appendChild(icon('feather', 16));
+        // Off by default (owner, 2026-12-04); on, Whip captions are set to cache, which also needs
+        // the project's render cache on (amber until it is).
+        const cache = $('cacheBtn');
+        const want = S.settings.whipCache === true;
+        cache.hidden = !isWhip();
+        cache.className = 'pin cache' + (!want ? '' : S.cacheOff ? ' off' : ' ok');
+        cache.title = !want ? t('hd.cacheOff') : S.cacheOff ? t('hd.cacheNone') : t('hd.cacheOn');
+        cache.setAttribute('aria-label', cache.title);
+        cache.setAttribute('aria-pressed', String(want));
+        cache.disabled = busy;
+        cache.onclick = () => {
+            if (want && !S.cacheOff) {
+                S.settings.whipCache = false;
+                saveSettings();
+                renderScreen();
+                return;
+            }
+            S.settings.whipCache = true;
+            saveSettings();
+            if (S.cacheOff) renderCacheOn();
+            else renderScreen();
+        };
+        if (!cache.firstChild) cache.appendChild(icon('cache', 16));
+    }
+
+    // Light editing is on unless turned off (owner, 2026-12-04: on by default).
+    function lightEditing() {
+        return S.settings.lightEdit !== false;
     }
 
     function renderRail() {
@@ -477,6 +555,15 @@
         let msg = '';
         let actions = [];
         const caps = S.data.captions.length;
+        // Resolve turned to its Deliver page with light Whip captions on the timeline (watchPage).
+        if (S.lightAsk && !S.progress) {
+            const ask = t('de.lightAsk', { n: S.lightAsk });
+            $('footer').replaceChildren(h('div', { class: 'bar' },
+                h('span', { class: 'msg err', title: ask }, ask),
+                h('button', { type: 'button', class: 'btn ghost', onclick: () => { S.lightAsk = 0; renderFooter(); } }, t('de.lightLater')),
+                primary(t('de.makeFinal'), makeFinal, !!S.busy)));
+            return;
+        }
         if (S.screen === 'style') {
             msg = t('style.selected', { name: currentStyleName() });
             actions = [primary(`${t('ed.next')}: ${t('nav.transcribe')}`, () => go('transcribe'))];
@@ -511,8 +598,13 @@
         S.screen = screen;
         S.message = null;
         S.confirmRebuild = false;
-        if (screen === 'deliver') S.tracks = undefined;
+        if (screen === 'deliver') {
+            S.tracks = undefined;
+            S.pvPlay = undefined; // the preview opens on the caption at the playhead (followPlayhead)
+        }
         render();
+        // Edit's Update shows while the track the captions were placed on still holds them.
+        if (screen === 'edit' && S.data.delivered && S.connected) loadTracks();
         $('screen').scrollTop = 0;
         if (screen === 'deliver' && !S.guideArmed) {
             S.guideArmed = true;
@@ -531,12 +623,35 @@
         const views = { style: viewStyle, transcribe: viewTranscribe, edit: viewEdit, deliver: viewDeliver, presets: () => h('div', null, viewPresets()), settings: viewSettings };
         pvTimers.forEach(clearInterval);
         pvTimers = [];
+        renderHeaderToggles(); // they follow the style, busy and light editing
         const screen = $('screen');
         const top = screen.scrollTop;
         const offer = copyOfferNote();
+        const typing = typingIn(screen);
         screen.replaceChildren(...(offer ? [offer] : []), views[S.screen]());
         screen.scrollTop = top;
         screen.classList.toggle('scrolled', screen.scrollTop > 0);
+        if (typing) typing.restore(screen);
+    }
+
+    // The text field being typed in (by id, or class and data-i: Spelling's caption fields), so a
+    // redraw puts the caret, the selected letters and what was typed back in its new copy.
+    function typingIn(screen) {
+        const el = document.activeElement;
+        if (!el || !screen.contains(el) || !/^(INPUT|TEXTAREA)$/.test(el.tagName)) return null;
+        if (el.tagName === 'INPUT' && !/^(text|search)$/.test(el.type)) return null;
+        const sel = el.id ? `#${CSS.escape(el.id)}` : el.dataset.i != null && el.classList.length ? `${el.tagName.toLowerCase()}.${[...el.classList].map(CSS.escape).join('.')}[data-i="${el.dataset.i}"]` : null;
+        if (!sel) return null;
+        const { value, selectionStart, selectionEnd, selectionDirection } = el;
+        return {
+            restore(root) {
+                const twin = root.querySelector(sel);
+                if (!twin || twin === el) return;
+                twin.value = value;
+                twin.focus({ preventScroll: true });
+                twin.setSelectionRange(selectionStart, selectionEnd, selectionDirection || 'none');
+            }
+        };
     }
 
     // ------------------------------------------------------------ Style
@@ -772,7 +887,7 @@
         if (!S.bin && !S.binLoading && S.connected) setTimeout(scanBin, 0);
         const st = S.settings.style;
         const head = h('div', { class: 'list-item', style: 'cursor:default' },
-            h('span', { style: 'flex:1' }, S.bin && S.bin.found ? t('style.binFound', { name: 'Cap-o-matic', count: binTemplates().length }) : 'Cap-o-matic'),
+            h('span', { style: 'flex:1' }, S.bin && S.bin.found ? t('style.binFound', { name: 'Cap-o-matic', count: binTemplates().length }) : 'Cap-o-matic', tip(t('style.binHelp'))),
             h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('style.rescan'), title: t('style.rescan'), onclick: scanBin }, icon('refresh', 15)));
         let body;
         if (S.binLoading || !S.bin) body = h('div', { class: 'busy pad' }, h('span', { class: 'spinner' }));
@@ -790,7 +905,7 @@
                 g.ids.length > 1 ? h('span', { class: 'hint', title: t('style.copies', { n: g.ids.length }) }, '×' + g.ids.length) : null);
             }));
         }
-        return h('div', { class: 'pad stack' }, head, body, h('p', { class: 'hint', style: 'margin:4px 0 0' }, t('style.binHelp')));
+        return h('div', { class: 'pad stack' }, head, body);
     }
 
     // ------------------------------------------------------------ Transcribe
@@ -806,7 +921,7 @@
     }
 
     function buildCaptions(list) {
-        return Core.phrases.build(list, S.settings.rules, fps());
+        return Core.phrases.build(Core.phrases.trimStretched(list, fps()), S.settings.rules, fps());
     }
 
     function selectedTracks() {
@@ -883,7 +998,7 @@
         if (!tl) return h('div', { class: 'empty' }, h('strong', null, S.connected === false ? t('conn.bad') : ''), t('err.noTimeline'));
         const parts = [
             section(t('tr.source')),
-            h('div', { class: 'pad' }, seg([['audio', t('tr.audio')], ['track', t('tr.track')], ['srt', t('tr.srt')], ['copy', t('tr.copy')]], S.source, (v) => {
+            h('div', { class: 'pad' }, seg([['audio', t('tr.audio'), false, t('tr.engineNote')], ['track', t('tr.track'), false, t('tr.estimated')], ['srt', t('tr.srt'), false, t('tr.estimated')], ['copy', t('tr.copy'), false, t('cp.hint')]], S.source, (v) => {
                 S.source = v;
                 if (v === 'copy') S.copySources = undefined; // read again: other timelines may have changed
                 renderScreen();
@@ -921,8 +1036,7 @@
         let action;
         if (S.busy) {
             action = h('div', null,
-                h('div', { class: 'busy' }, h('span', { class: 'spinner' }), h('span', { id: 'busyText' }, t('tr.busy', { s: 0 }))),
-                h('p', { class: 'hint', style: 'margin:8px 0 0' }, t('tr.busyHint')));
+                h('div', { class: 'busy' }, h('span', { class: 'spinner' }), h('span', { id: 'busyText' }, t('tr.busy', { s: 0 })), tip(t('tr.busyHint'))));
         } else {
             action = h('button', { type: 'button', class: 'btn block', disabled: !chosen.size, onclick: doTranscribe },
                 S.data.transcript ? t('tr.again') : t('tr.go'));
@@ -931,7 +1045,6 @@
         return h('div', null,
             h('div', { class: 'row top-align', style: 'margin-top:8px' }, h('span', { class: 'lbl', style: 'padding-top:1px' }, t('tr.tracks')), tracks),
             h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('tr.range')), h('span', null, range)),
-            note(t('tr.engineNote')),
             S.existing && !S.data.transcript ? note([
                 t('tr.useExisting', { words: S.existing.words.length }), ' ',
                 h('button', { type: 'button', class: 'linklike', onclick: () => setTranscript(S.existing) }, t('tr.useIt'))
@@ -948,7 +1061,6 @@
                 select('subTrack', tl.subtitle.map((s) => [s.index, `ST${s.index} · ${s.name} · ${t('tr.cues', { n: s.items })}`]), S.subTrack, (v) => {
                     S.subTrack = Number(v);
                 })),
-            note(t('tr.estimated')),
             h('div', { class: 'pad', style: 'margin-top:10px' },
                 S.busy ? h('div', { class: 'busy' }, h('span', { class: 'spinner' })) : h('button', { type: 'button', class: 'btn block', onclick: readSubtitleTrack }, t('tr.readTrack'))),
             transcriptSummary());
@@ -970,7 +1082,7 @@
             }
         }, icon('upload', 22), h('span', null, t('tr.drop')),
         h('button', { type: 'button', class: 'btn small', onclick: () => input.click() }, t('tr.browse')), input);
-        return h('div', { style: 'margin-top:10px' }, zone, note(t('tr.estimated')), transcriptSummary());
+        return h('div', { style: 'margin-top:10px' }, zone, transcriptSummary());
     }
 
     function viewRules() {
@@ -1185,6 +1297,7 @@
         if (S.sel >= next.length) S.sel = next.length - 1;
         saveDataSoon();
         if (!quiet) renderScreen();
+        else refreshUpdate();
         renderFooter();
     }
 
@@ -1215,7 +1328,10 @@
     function wordClick(ev, ci, wi) {
         const E = Core.edit;
         const caps = S.data.captions;
-        if (S.editMode === 'emph') commit(E.paint(caps, ci, wi, brush()));
+        // A word the Whip style colours by itself: the first click takes that colour off; after that
+        // the brush paints it as any other word (noAccent stays, so unpainting leaves it plain).
+        if (S.editMode === 'emph' && autoAccent(caps[ci], wi)) commit(E.setNoAccent(caps, ci, wi, true));
+        else if (S.editMode === 'emph') commit(E.paint(caps, ci, wi, brush()));
         // Line break mode (or Shift+click in Group): line 2 starts at this word; again for one line.
         else if (S.editMode === 'break' || ev.shiftKey) commit(E.setLineBreak(caps, ci, wi));
         else commit(E.split(caps, ci, wi));
@@ -1228,8 +1344,19 @@
         return next.length === before.length;
     }
 
+    // The colour the Whip style gives word wi of caption c by itself (Hierarchy's accent), or null:
+    // not when the word is painted or its accent was taken off.
+    function autoAccent(c, wi) {
+        if (!c || !c.words[wi] || c.words[wi].emph || c.words[wi].noAccent || !isWhip()) return null;
+        const L = look();
+        const placed = whipWords(c, L);
+        const k = Core.whip.accentIndex(placed.map((w) => w.text), L.whip);
+        return k >= 0 && placed[k].index === wi ? Core.whip.settings(L.whip).accent : null;
+    }
+
     function wordChip(w, ci, wi) {
-        const e = w.emph;
+        const auto = S.editMode === 'emph' ? autoAccent(S.data.captions[ci], wi) : null;
+        const e = w.emph || (auto ? { color: auto } : null);
         const style = e
             ? `color:${e.color};border-color:${e.color}99;background:${e.color}1f;font-weight:600;font-size:${Math.round(13 * (e.size || 1))}px;` +
               (e.font ? `font-family:'${e.font}',var(--sans);` : '')
@@ -1237,7 +1364,7 @@
         const items = (w.spell || w.fixedFrom != null) ? spellItems() : null;
         const current = items && items[S.spellIdx || 0];
         const cls = 'word' + (w.spell ? ' sp-unsure' : '') + (w.fixedFrom != null ? ' sp-fixed' : '') + (current && current.ci === ci && current.wi === wi ? ' sp-on' : '');
-        const title = w.spell ? t('sp.markUnsure', { choices: w.spell.join(', ') }) : w.fixedFrom != null ? t('sp.markFixed', { from: w.fixedFrom }) : null;
+        const title = w.spell ? t('sp.markUnsure', { choices: w.spell.join(', ') }) : w.fixedFrom != null ? t('sp.markFixed', { from: w.fixedFrom }) : auto ? t('ed.accentAuto') : null;
         return h('button', { type: 'button', class: cls, style, title, onclick: (ev) => wordClick(ev, ci, wi) }, w.text);
     }
 
@@ -1257,7 +1384,6 @@
         const E = Core.edit;
         const n = E.prunedCount(caps);
         return h('div', { class: 'brush' },
-            h('p', { class: 'hint', style: 'margin:0' }, t('ed.hintPrune')),
             h('div', { class: 'prune-actions' },
                 h('button', { type: 'button', class: 'btn small primary', onclick: () => commit(E.regroup(S.data.captions, S.settings.rules, fps())) }, t('ed.regroup')),
                 h('span', { class: 'lbl' }, t('ed.prunedCount', { n })),
@@ -1293,18 +1419,75 @@
             h('div', { class: 'line' }, chips.slice(c.lineBreak)));
     }
 
+    // A caption's Start and End. Owner, 2026-12-04: a frame a click is a pain over four seconds. So:
+    // a click moves a frame, Shift+click a second; held down, it keeps going, faster the longer
+    // it's held (shown as it goes, one undo step when let go); and each edge can jump to Resolve's
+    // playhead. edit.nudge keeps it clear of the neighbours either way.
     function nudgeBar(c, i) {
         const E = Core.edit;
-        const step = (edge, delta, label) => h('button', {
-            type: 'button', class: 'icon-btn step', 'aria-label': label, title: label,
-            onclick: () => commit(E.nudge(S.data.captions, i, edge, delta))
-        }, delta < 0 ? '−' : '+');
+        const P = Core.phrases;
+        const shown = { start: h('span', { class: 'tcv' }, tc(P.start(c))), end: h('span', { class: 'tcv' }, tc(P.end(c))) };
+        const step = (edge, dir, label) => {
+            let total = 0;
+            let timer = null;
+            const preview = () => {
+                const next = E.nudge(S.data.captions, i, edge, total);
+                shown[edge].textContent = tc(edge === 'start' ? P.start(next[i]) : P.end(next[i]));
+            };
+            const stop = () => {
+                window.removeEventListener('pointerup', stop);
+                window.removeEventListener('pointercancel', stop);
+                clearTimeout(timer);
+                timer = null;
+                if (total) commit(E.nudge(S.data.captions, i, edge, total));
+                total = 0;
+            };
+            return h('button', {
+                type: 'button', class: 'icon-btn step', 'aria-label': label, title: `${label} · ${t('ed.stepMore')}`,
+                onpointerdown: (e) => {
+                    if (e.button !== 0) return;
+                    const big = e.shiftKey ? Math.round(fps()) : 1;
+                    const t0 = performance.now();
+                    total = dir * big;
+                    preview();
+                    window.addEventListener('pointerup', stop);
+                    window.addEventListener('pointercancel', stop);
+                    // Held: after a moment, 1 frame a tick, then 3, then 8 (about 4 s of 30 fps a second).
+                    const tick = () => {
+                        const held = performance.now() - t0;
+                        total += dir * big * (held > 2500 ? 8 : held > 1200 ? 3 : 1);
+                        preview();
+                        timer = setTimeout(tick, 50);
+                    };
+                    timer = setTimeout(tick, 350);
+                },
+                // Keyboard (Enter or Space on the button): one step.
+                onclick: (e) => {
+                    if (e.detail === 0) commit(E.nudge(S.data.captions, i, edge, dir));
+                }
+            }, dir < 0 ? '−' : '+');
+        };
+        const toPlayhead = (edge) => h('button', {
+            type: 'button', class: 'icon-btn step', 'aria-label': t(edge === 'start' ? 'ed.startHere' : 'ed.endHere'), title: t(edge === 'start' ? 'ed.startHere' : 'ed.endHere'),
+            disabled: !S.connected,
+            onclick: async () => {
+                try {
+                    const frame = await call('playhead');
+                    const cur = S.data.captions[i];
+                    const at = edge === 'start' ? P.start(cur) : P.end(cur);
+                    const next = E.nudge(S.data.captions, i, edge, frame - at);
+                    if (next !== S.data.captions) commit(next);
+                } catch (e) {
+                    flash(e.message, true);
+                }
+            }
+        }, icon('playhead', 14));
         const nudged = c.nudgeStart || c.nudgeEnd;
         return h('div', { class: 'nudge' },
             h('span', { class: 'lbl' }, t('ed.start')),
-            step('start', -1, t('ed.earlier')), h('span', { class: 'tcv' }, tc(Core.phrases.start(c))), step('start', 1, t('ed.later')),
+            step('start', -1, t('ed.earlier')), shown.start, step('start', 1, t('ed.later')), toPlayhead('start'),
             h('span', { class: 'lbl', style: 'margin-left:6px' }, t('ed.end')),
-            step('end', -1, t('ed.earlier')), h('span', { class: 'tcv' }, tc(Core.phrases.end(c))), step('end', 1, t('ed.later')),
+            step('end', -1, t('ed.earlier')), shown.end, step('end', 1, t('ed.later')), toPlayhead('end'),
             nudged ? h('button', { type: 'button', class: 'linklike', style: 'margin-left:6px', onclick: () => commit(E.resetNudge(S.data.captions, i)) }, t('ed.reset')) : null);
     }
 
@@ -1333,7 +1516,6 @@
         // The same swatches as Deliver's colours, with the screen picker: the colour input's own
         // eyedropper only reaches the panel's window (owner, 2026-11-28: the brush still had only that).
         return h('div', { class: 'brush' },
-            h('p', { class: 'hint', style: 'margin:0' }, t('ed.hintEmph')),
             h('div', { class: 'row', style: 'padding:0' }, h('span', { class: 'lbl' }, t('ed.color')),
                 colorSwatches(EMPH_COLORS, b.color, (c) => set({ color: c }), t('ed.color'))),
             h('div', { class: 'row', style: 'padding:0' }, h('span', { class: 'lbl' }, t('ed.size')),
@@ -1379,22 +1561,21 @@
         else if (mode === 'spell') {
             // Words fixed, split or joined change the counts: the phrase rules group them again.
             panel = h('div', { class: 'brush' },
-                h('p', { class: 'hint', style: 'margin:0' }, t('ed.hintSpell')),
                 h('div', { class: 'prune-actions' },
                     h('button', { type: 'button', class: 'btn small primary', title: t('ed.regroupAllTitle'), onclick: () => commit(Core.edit.regroup(S.data.captions, S.settings.rules, fps())) }, t('ed.regroupAll'))));
         }
-        else if (mode === 'break') panel = h('p', { class: 'hint' }, t('ed.hintBreakMode'));
+        else if (mode === 'break') panel = null;
         else if (mode === 'prune') panel = prunePanel(caps);
         else {
-            panel = h('div', null,
-                h('p', { class: 'hint' }, t('ed.hintGroup'),
-                    S.settings.rules.lines === 2 || caps.some((c) => c.lineBreak != null) ? [' ', t('ed.hintBreak')] : null),
-                ctaRow());
+            panel = ctaRow();
         }
+        // How the mode works: on the heading's tip, not taking room above the list.
+        const how = { prune: t('ed.hintPrune'), spell: t('ed.hintSpell'), emph: t('ed.hintEmph'), break: t('ed.hintBreakMode') }[mode]
+            || t('ed.hintGroup') + (S.settings.rules.lines === 2 || caps.some((c) => c.lineBreak != null) ? ' ' + t('ed.hintBreak') : '');
         // Everything above the captions stays put (every mode); only the caption list scrolls.
         const top = h('div', { class: 'ed-sticky' },
-            h('div', { class: 'section-row' }, section(t('ed.title', { n: caps.length })),
-                h('div', { class: 'tools' },
+            h('div', { class: 'section-row' }, section(t('ed.title', { n: caps.length }), how),
+                h('div', { class: 'tools' }, h('span', { id: 'edUpdate', class: 'slot' }, updateButton()),
                     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('ed.undo'), title: t('ed.undo'), disabled: !S.hist.past.length, onclick: undo }, icon('undo', 15)),
                     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('ed.redo'), title: t('ed.redo'), disabled: !S.hist.future.length, onclick: redo }, icon('redo', 15)))),
             h('div', { class: 'pad', style: 'margin-bottom:10px' }, seg([['group', t('ed.group')], ['prune', t('ed.prune')], ['spell', t('ed.spell')], ['emph', t('ed.emph')], ['break', t('ed.breakMode')]], mode, (v) => {
@@ -1408,18 +1589,66 @@
             if (top.isConnected) $('screen').style.setProperty('--ed-sticky-h', `${top.offsetHeight + 6}px`);
         });
         return h('div', null, top,
-            h('div', { class: 'caps', id: 'capList' }, caps.map((c, i) => captionRow(c, i, caps.length))));
+            h('div', { class: 'caps', id: 'capList' }, caps.map((c, i) => [captionRow(c, i, caps.length), mode === 'group' ? gapRow(i) : null])));
+    }
+
+    // Between two captions with time between them (Group): words the transcription missed can be
+    // typed in there (edit.insertAfter). A thin "+ 4.6 s" line; clicked, a field.
+    function gapRow(i) {
+        const caps = S.data.captions;
+        const next = caps[i + 1];
+        if (!next || caps[i].cta || next.cta) return null;
+        const gap = Core.phrases.start(next) - Core.phrases.end(caps[i]);
+        if (gap < Math.round(fps() * 0.7)) return null;
+        const secs = (gap / fps()).toFixed(1);
+        if (S.gapAt !== i) {
+            return h('button', { type: 'button', class: 'gap', title: t('ed.gapTitle'), onclick: () => {
+                S.gapAt = i;
+                renderScreen();
+            } }, t('ed.gap', { s: secs }));
+        }
+        const close = () => {
+            S.gapAt = null;
+            renderScreen();
+        };
+        const apply = () => {
+            const out = Core.edit.insertAfter(caps, i, input.value, { rules: S.settings.rules, fps: fps() });
+            S.gapAt = null;
+            if (out === caps) {
+                if (input.value.trim()) flash(t('ed.gapNoRoom'), true);
+                renderScreen();
+            } else commit(out);
+        };
+        const input = h('input', {
+            class: 'field', type: 'text', placeholder: t('ed.gapPlaceholder'), 'aria-label': t('ed.gapTitle'),
+            onkeydown: (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    apply();
+                } else if (e.key === 'Escape') close();
+            }
+        });
+        queueMicrotask(() => input.focus());
+        return h('div', { class: 'gap open sp-type' }, input,
+            h('button', { type: 'button', class: 'btn small', onclick: apply }, t('ed.gapAdd')),
+            h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('ed.gapCancel'), title: t('ed.gapCancel'), onclick: close }, '×'));
     }
 
     // Follows Resolve's playhead while the Edit screen is open: the caption on screen gets marked.
     let polling = false;
     async function pollPlayhead() {
-        if (S.screen !== 'edit' || document.hidden || S.busy || polling || !S.data.captions.length || !S.connected) return;
+        if ((S.screen !== 'edit' && S.screen !== 'deliver') || document.hidden || S.busy || polling || !S.data.captions.length || !S.connected) return;
         polling = true;
         try {
             const frame = await call('playhead');
-            const idx = Core.edit.captionAt(S.data.captions, frame);
-            if (idx !== S.playIdx) {
+            const placed = placedAt(frame);
+            const idx = placed === null ? Core.edit.captionAt(S.data.captions, frame) : placed;
+            // Deliver follows a playhead parked on a caption, not one playing through them.
+            const parked = frame === S.lastFrame;
+            S.lastFrame = frame;
+            if (S.screen === 'deliver') {
+                if (parked) followPlayhead(idx);
+            } else if (idx !== S.playIdx) {
                 S.playIdx = idx;
                 document.querySelectorAll('#capList .cap.play').forEach((el) => el.classList.remove('play'));
                 const row = idx >= 0 ? document.querySelector(`#capList .cap[data-i="${idx}"]`) : null;
@@ -1434,6 +1663,58 @@
         } finally {
             polling = false;
         }
+    }
+
+    // The delivered caption whose clip is under the frame (the highest track's, as Resolve shows
+    // it), -1 for none, or null while where they sit isn't known (placedNow).
+    function placedAt(frame) {
+        const times = placedNow();
+        if (!times) return null;
+        let best = -1;
+        times.forEach((p, i) => {
+            if (p && p.start <= frame && frame < p.end && (best < 0 || p.track > times[best].track)) best = i;
+        });
+        return best;
+    }
+
+    // Where the delivered clips sit, read again every few seconds on Edit and Deliver, so a caption
+    // stretched or moved in Resolve shows as one to update without clicking the panel first (owner,
+    // 2026-12-04: no Update button after stretching one; the panel only looked on focus). Spaced
+    // out to at least three times as long as a reading takes, for long timelines.
+    let placedPolling = false;
+    let placedNext = 0;
+    async function pollPlaced() {
+        if ((S.screen !== 'edit' && S.screen !== 'deliver') || document.hidden || S.busy || placedPolling || !S.connected || !S.data.delivered || Date.now() < placedNext) return;
+        placedPolling = true;
+        const began = Date.now();
+        const before = JSON.stringify(S.placed && S.placed.times);
+        const tracks = placedTracks();
+        try {
+            if (await loadPlaced()) afterPointer(() => (S.screen === 'edit' || S.screen === 'deliver') && renderScreen());
+            else if (JSON.stringify(S.placed && S.placed.times) !== before) refreshUpdate();
+            // A caption moved to another track: Deliver's count of the timeline's captions follows.
+            if (S.screen === 'deliver' && placedTracks() !== tracks) loadTracks();
+        } finally {
+            placedPolling = false;
+            placedNext = Date.now() + Math.max(2000, 3 * (Date.now() - began));
+        }
+    }
+
+    // Deliver's preview follows Resolve's playhead (owner, 2026-12-04: the words are placed where you
+    // see them on the timeline, so the caption to fix is the one you're parked on). Only when the
+    // playhead reaches another caption: ‹ › and Longest keep their pick while it stays put.
+    function followPlayhead(idx) {
+        if (idx === S.pvPlay) return;
+        S.pvPlay = idx;
+        if (idx < 0 || idx === S.pvIdx) return;
+        // Not while a setting is being typed or picked: the redraw would take the field away.
+        const el = document.activeElement;
+        if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && el.type !== 'checkbox') {
+            S.pvPlay = undefined; // tried again on the next poll
+            return;
+        }
+        S.pvIdx = idx;
+        afterPointer(() => S.screen === 'deliver' && renderScreen());
     }
 
     async function exportSrt() {
@@ -1568,7 +1849,10 @@
             // Whip's words don't track; its fade is per word.
             tracking: L.tracking.on && !whip ? Object.assign({}, L.tracking) : undefined, fps: fps(),
             emphOverride: S.deliverMode === 'modify' && L.emphOn ? { color: L.emphColor, size: L.emphSize } : undefined,
-            whip: whip ? Core.whip.settings(L.whip) : undefined
+            whip: whip ? Core.whip.settings(L.whip) : undefined,
+            light: whip && lightEditing() ? true : undefined,
+            // Whip captions set to cache only when asked (the header's cache icon).
+            cache: whip && S.settings.whipCache === true ? true : undefined
         };
     }
 
@@ -1621,6 +1905,27 @@
             S.tracks = S.tracks.concat({ index, name: 'Cap-o-matic', ours: 0, others: 0 }).sort((a, b) => a.index - b.index);
         }
         loadTracks();
+    }
+
+    // Tracks the bridge removed (empty ones the panel made, resolve.js tidyTracks): the track numbers
+    // the panel keeps follow. Call before taking the result's own track numbers (already renumbered).
+    function renumber(res) {
+        const gone = res && res.tidied;
+        if (!Array.isArray(gone) || !gone.length) return;
+        const shift = (t) => (!Number.isInteger(t) ? t : gone.includes(t) ? null : t - gone.filter((i) => i < t).length);
+        S.data.track = shift(S.data.track);
+        const d = S.data.delivered;
+        // A delivery whose track went: found again by id (loadPlaced).
+        if (d && Number.isInteger(d.track)) d.track = shift(d.track) || d.track;
+    }
+
+    // After a test caption: its id kept with the timeline, the track numbers following any removed.
+    function tested(res) {
+        renumber(res);
+        if (Array.isArray(res.testIds)) {
+            S.data.testIds = res.testIds;
+            saveDataSoon();
+        }
     }
 
     function setDeliverTrack(tr) {
@@ -1742,7 +2047,8 @@
             S.tracks = null;
             S.tracksError = e.message;
         }
-        if (S.screen === 'deliver') {
+        await loadPlaced();
+        if (S.screen === 'deliver' || S.screen === 'edit') {
             renderScreen();
             renderFooter();
         }
@@ -1939,7 +2245,7 @@
         const out = [];
         (c ? c.words : []).forEach((w, index) => {
             const text = Core.textfx.apply(w.text, L.caseMode, L.strip);
-            if (text) out.push({ text, emph: w.emph ? Object.assign({}, w.emph, over) : null, at: w.at || null, start: w.start, index });
+            if (text) out.push({ text, emph: w.emph ? Object.assign({}, w.emph, over) : null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent, start: w.start, index });
         });
         return out;
     }
@@ -2214,14 +2520,16 @@
 
     // Whip's preview clock: frames count from t0, kept outside the preview so that a redraw (every
     // slider step) plays on instead of starting the caption over. Another caption starts it again.
-    const whipClock = { t0: 0, idx: null };
+    const whipClock = { t0: 0, idx: null, hoverK: -1 };
     const BLUR_SAMPLES = 9;
     const WHIP_GAP = 12; // empty frames between loops
 
     // Whip's preview: the caption shown, its words whipping in and out on a canvas over the
     // stand-in speaker in their real timing, looped, with the motion blur the comp gives them.
-    // Drag a word to give it a place of its own (word.at); the loop holds on the frame where every
-    // word is in while it's dragged. With reduced motion, that frame only.
+    // Drag a word to give it a place of its own (word.at), turn the wheel over it for a size of its
+    // own (word.scale), aim it (word.dir: right-click for two dials, or the arrow keys over it, Shift
+    // for the way out), double-click it to put it back; the loop holds on the frame where every word
+    // is in while the pointer is over the preview. With reduced motion, that frame only.
     function whipPreview(W, H, fw, fh, portrait, L) {
         const i = S.pvIdx;
         const c = hooked(S.data.captions[i], i);
@@ -2230,7 +2538,7 @@
         const placed = whipLayout(words, i, L, W, H);
         const starts = words.map((w) => Math.max(0, w.start - clip.start));
         const len = Math.max(1, clip.end - clip.start);
-        const keys = Core.whip.animate(placed, starts, len, L.whip, L.fade.on ? L.fade : null);
+        let keys = Core.whip.animate(placed, starts, len, L.whip, L.fade.on ? L.fade : null);
         const rest = Core.whip.restFrame(starts, len, L.whip);
         const shutter = Core.whip.settings(L.whip).shutter / 360;
         const still = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -2283,10 +2591,54 @@
                 ctx.globalAlpha = 1;
                 ctx.drawImage(layer, 0, 0);
             }
+            drawAim();
+        };
+        // The word being aimed shows its way in (solid, into the word) and out (dashed, away from
+        // it): two short arrows, only while it's aimed.
+        const showing = () => (S.whipAim && S.whipAim.ci === i ? words.findIndex((w) => w.index === S.whipAim.wi) : aimFlash && performance.now() < aimFlash.until ? aimFlash.k : -1);
+        const drawAim = () => {
+            const k = showing();
+            if (k < 0 || !placed[k]) return;
+            const p = placed[k];
+            const reach = Math.max(60, W * 0.08);
+            // From the edge of the word's box in that direction, a little out.
+            const edge = (u) => Math.min(Math.abs(u[0]) > 1e-6 ? p.width / 2 / Math.abs(u[0]) : Infinity, Math.abs(u[1]) > 1e-6 ? (p.asc + p.desc) / 2 / Math.abs(u[1]) : Infinity) + 8;
+            const arrow = (deg, from, to, dashed, color) => {
+                const u = [Math.cos((deg * Math.PI) / 180), -Math.sin((deg * Math.PI) / 180)];
+                const r = edge(u);
+                from += r;
+                to += r;
+                const a = [(p.cx + u[0] * from) * K, (p.cy + u[1] * from) * K];
+                const b = [(p.cx + u[0] * to) * K, (p.cy + u[1] * to) * K];
+                const d = [b[0] - a[0], b[1] - a[1]];
+                const n = Math.hypot(d[0], d[1]) || 1;
+                const e = [d[0] / n, d[1] / n];
+                const hs = 7 * dpr;
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.globalAlpha = 1;
+                ctx.strokeStyle = color;
+                ctx.fillStyle = color;
+                ctx.lineWidth = 2 * dpr;
+                ctx.setLineDash(dashed ? [5 * dpr, 4 * dpr] : []);
+                ctx.beginPath();
+                ctx.moveTo(a[0], a[1]);
+                ctx.lineTo(b[0], b[1]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.beginPath();
+                ctx.moveTo(b[0], b[1]);
+                ctx.lineTo(b[0] - e[0] * hs - e[1] * hs * 0.6, b[1] - e[1] * hs + e[0] * hs * 0.6);
+                ctx.lineTo(b[0] - e[0] * hs + e[1] * hs * 0.6, b[1] - e[1] * hs - e[0] * hs * 0.6);
+                ctx.closePath();
+                ctx.fill();
+            };
+            arrow(p.in, reach, 0, false, '#FF8A1F');
+            arrow(p.out, 0, reach, true, '#FFFFFF');
         };
 
         // Dragging: a word is picked by its box at rest (tilt aside), 6 screen pixels of slack.
         let drag = null;
+        let sizing = null; // { k, scale, timer } while the wheel sizes a word
         let last = null;
         const slack = (6 * W) / fw;
         const toFrame = (e) => {
@@ -2300,6 +2652,77 @@
             }
             return -1;
         };
+
+        // Aiming a word: its directions change in place (the layout's in/out for it, the keys again),
+        // and are kept once let go, one step of undo. dir: { in, out }, null keys left to the style.
+        let aimFlash = null; // { k, until }: arrows shown a moment after the keys aim a word
+        let aimTimer = null;
+        const aimLive = (k, dir) => {
+            const fresh = whipLayout(words.map((w, j) => (j === k ? Object.assign({}, w, { dir }) : w)), i, L, W, H)[k];
+            placed[k].in = fresh.in;
+            placed[k].out = fresh.out;
+            keys = Core.whip.animate(placed, starts, len, L.whip, L.fade.on ? L.fade : null);
+            last = null;
+        };
+        const aimKeep = (k, dir) => {
+            const d = Core.whip.wordDir({ dir });
+            const clean = d.in == null && d.out == null ? null : Object.assign(d.in == null ? {} : { in: d.in }, d.out == null ? {} : { out: d.out });
+            const wi = words[k].index;
+            commitPlaces(withPlaces((ci, j) => (ci === i && j === wi ? { dir: clean } : undefined)));
+        };
+        // The arrow keys over a word: where it comes in from (Shift: where it goes out), the keys held
+        // together making the diagonals. Kept a moment after the last key, as one step.
+        let hoverK = -1;
+        const held = new Set();
+        const ARROWS = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+        let keyDir = null;
+        const listen = (on) => {
+            const how = on ? 'addEventListener' : 'removeEventListener';
+            document[how]('keydown', onKey);
+            document[how]('keyup', onKey);
+        };
+        const onKey = (e) => {
+            // A preview drawn again leaves its listeners to the new one.
+            if (!canvas.isConnected) return listen(false);
+            if (!(e.key in ARROWS) || hoverK < 0 || drag || sizing) return;
+            if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable], .dial')) return;
+            e.preventDefault();
+            if (e.type === 'keyup') {
+                held.delete(e.key);
+                return;
+            }
+            held.add(e.key);
+            const v = [...held].reduce((a, key) => [a[0] + ARROWS[key][0], a[1] + ARROWS[key][1]], [0, 0]);
+            if (!v[0] && !v[1]) return;
+            const deg = Math.round(((Math.atan2(v[1], v[0]) * 180) / Math.PI + 360) % 360);
+            const k = hoverK;
+            if (!keyDir || keyDir.k !== k) keyDir = { k, dir: Object.assign({}, Core.whip.wordDir(words[k])) };
+            keyDir.dir[e.shiftKey ? 'out' : 'in'] = deg;
+            aimLive(k, keyDir.dir);
+            aimFlash = { k, until: performance.now() + 1400 };
+            clearTimeout(aimTimer);
+            aimTimer = setTimeout(() => {
+                const d = keyDir;
+                keyDir = null;
+                if (d) aimKeep(d.k, d.dir);
+            }, 600);
+        };
+        canvas.addEventListener('pointerenter', () => listen(true));
+        canvas.addEventListener('pointerleave', () => {
+            hoverK = whipClock.hoverK = -1;
+            held.clear();
+            listen(false);
+        });
+        // Right-click a word: its two dials under the preview (S.whipAim), until closed.
+        canvas.addEventListener('contextmenu', (e) => {
+            const [x, y] = toFrame(e);
+            const k = hit(x, y);
+            if (k < 0) return;
+            e.preventDefault();
+            S.whipAim = { ci: i, wi: words[k].index };
+            const old = canvas.closest('.pv-wrap');
+            if (old) old.replaceWith(previewFrame());
+        });
         canvas.addEventListener('pointerdown', (e) => {
             if (e.button !== 0) return;
             const [x, y] = toFrame(e);
@@ -2316,7 +2739,8 @@
         canvas.addEventListener('pointermove', (e) => {
             const [x, y] = toFrame(e);
             if (!drag) {
-                canvas.classList.toggle('over', hit(x, y) >= 0);
+                hoverK = whipClock.hoverK = hit(x, y);
+                canvas.classList.toggle('over', hoverK >= 0);
                 return;
             }
             const p = placed[drag.k];
@@ -2333,7 +2757,7 @@
             canvas.classList.remove('dragging');
             if (keep && d.moved) {
                 const at = { x: round4(p.cx / W), y: round4(p.cy / H) };
-                commitPlaces(withPlaces((ci, wi) => (ci === i && wi === words[d.k].index ? at : undefined)));
+                commitPlaces(withPlaces((ci, wi) => (ci === i && wi === words[d.k].index ? { at } : undefined)));
                 return;
             }
             p.cx = d.x0;
@@ -2344,6 +2768,67 @@
         canvas.addEventListener('pointerup', () => drop(true));
         canvas.addEventListener('pointercancel', () => drop(false));
 
+        // The wheel over a word sizes it: only that word is drawn again while it turns (its sprite and
+        // box scaled in place), and the size is kept once the wheel rests, as one step of undo.
+        canvas.addEventListener('wheel', (e) => {
+            if (drag) return;
+            const [x, y] = toFrame(e);
+            const k = sizing ? sizing.k : hit(x, y);
+            if (k < 0) return;
+            e.preventDefault();
+            if (!sizing) sizing = { k, scale: Core.whip.wordScale(words[k]), timer: null };
+            const from = sizing.scale;
+            const to = Math.round(Math.min(Core.whip.SCALE_MAX, Math.max(Core.whip.SCALE_MIN, from * Math.pow(1.08, -Math.sign(e.deltaY)))) * 100) / 100;
+            if (to !== from) {
+                const p = placed[k];
+                const r = to / from;
+                for (const f of ['px', 'width', 'l', 'asc', 'desc', 'fasc', 'fdesc']) p[f] *= r;
+                sizing.scale = to;
+                sprites[k] = null;
+                draw(rest);
+            }
+            clearTimeout(sizing.timer);
+            sizing.timer = setTimeout(() => {
+                const d = sizing;
+                sizing = null;
+                const wi = words[d.k].index;
+                commitPlaces(withPlaces((ci, j) => (ci === i && j === wi ? { scale: d.scale === 1 ? null : d.scale } : undefined)));
+            }, 450);
+        }, { passive: false });
+        // Double-click: the word back where, how big and which way its pattern has it.
+        canvas.addEventListener('dblclick', (e) => {
+            const [x, y] = toFrame(e);
+            const k = hit(x, y);
+            if (k < 0 || drag || sizing) return;
+            const wi = words[k].index;
+            commitPlaces(withPlaces((ci, j) => (ci === i && j === wi ? { at: null, scale: null, dir: null } : undefined)));
+        });
+
+        // The aimed word's dials: where it comes in from and where it goes out, live in the preview,
+        // kept on release; "From the pattern" gives both back to the style.
+        function aimPanel() {
+            if (S.whipAim && S.whipAim.ci !== i) S.whipAim = null;
+            const k = S.whipAim ? words.findIndex((w) => w.index === S.whipAim.wi) : -1;
+            if (k < 0) return null;
+            const deg = (a) => ((Math.round(a) % 360) + 360) % 360;
+            const dir = Object.assign({}, Core.whip.wordDir(words[k]));
+            const close = () => {
+                S.whipAim = null;
+                const old = wrap.isConnected ? wrap : document.querySelector('.pv-wrap');
+                if (old) old.replaceWith(previewFrame());
+            };
+            const dialFor = (key, id, label, inward) => angleDial(id, label, deg(placed[k][key]), (v) => {
+                dir[key] = v;
+                aimLive(k, dir);
+            }, () => aimKeep(k, dir), inward);
+            return h('div', { class: 'pv-aim' },
+                h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('whip.aimWord', { w: words[k].text })),
+                    h('button', { type: 'button', class: 'linklike', title: t('whip.aimResetTitle'), onclick: () => aimKeep(k, null) }, t('whip.aimReset')),
+                    h('button', { type: 'button', class: 'linklike', onclick: close }, t('whip.aimClose'))),
+                dialFor('in', 'whAimIn', t('whip.aimIn'), true),
+                dialFor('out', 'whAimOut', t('whip.aimOut'), false));
+        }
+
         // The loop runs while the canvas is on screen: it isn't yet when built, and stops once replaced.
         let seen = false;
         let waits = 0;
@@ -2352,9 +2837,22 @@
                 if (!seen && ++waits < 30) requestAnimationFrame(tick);
                 return;
             }
+            if (!seen && canvas.matches(':hover')) {
+                // Drawn again under a still pointer (after a drop, a size, an aim): no pointerenter.
+                hoverK = whipClock.hoverK != null ? whipClock.hoverK : -1;
+                listen(true);
+            }
             seen = true;
-            if (!drag) {
-                const f = still ? rest : Math.floor(((Math.max(0, now - whipClock.t0) / 1000) * rate) % (len + WHIP_GAP));
+            if (!drag && !sizing) {
+                // With the pointer over the preview the loop holds where every word is in, so a word
+                // can be picked where it rests; it plays on from the clock once the pointer leaves.
+                // :hover rather than enter/leave events: a preview drawn again under a still pointer
+                // (after a drop or a size) holds too.
+                const f = still || canvas.matches(':hover') ? rest : Math.floor(((Math.max(0, now - whipClock.t0) / 1000) * rate) % (len + WHIP_GAP));
+                if (aimFlash && now >= aimFlash.until) {
+                    aimFlash = null;
+                    last = null;
+                }
                 if (f !== last) {
                     last = f;
                     draw(f);
@@ -2365,9 +2863,10 @@
         requestAnimationFrame(tick);
 
         const guide = portrait && L.guide ? h('img', { class: 'pv-guide', src: 'assets/guide-9x16.svg', alt: '' }) : null;
-        const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px` },
+        // How to handle the words: the preview's own tooltip, when the pointer rests on it.
+        const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px`, title: words.length ? t('whip.dragHint') : null },
             h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }), guide, canvas);
-        const wrap = h('div', { class: 'pv-wrap' }, frame, words.length ? h('p', { class: 'hint', style: 'margin:0;text-align:center' }, t('whip.dragHint')) : null);
+        const wrap = h('div', { class: 'pv-wrap' }, frame, aimPanel());
         // Measured in a fallback font until its own arrives: then laid out again.
         const wait = fontsPending(words.map((w) => canvasFont(whipFont(w, L), 100)));
         if (wait) {
@@ -2378,20 +2877,32 @@
         return wrap;
     }
 
-    // A new captions list with `at` changed on some words, copied on write so the list before
-    // stays whole for undo. place(ci, wi, word) → the word's new `at`, null to clear it, undefined
-    // to leave it. The same list when nothing changes.
-    function withPlaces(place) {
+    // A new captions list with `at` and `scale` changed on some words, copied on write so the list
+    // before stays whole for undo. patch(ci, wi, word) → { at, scale } to set (null clears one,
+    // a missing key leaves it), or undefined to leave the word. The same list when nothing changes.
+    function withPlaces(patch) {
         let any = false;
         const next = S.data.captions.map((c, ci) => {
             let changed = false;
             const words = c.words.map((w, wi) => {
-                const at = place(ci, wi, w);
-                if (at === undefined || (at === null && !w.at)) return w;
-                changed = true;
+                const p = patch(ci, wi, w);
+                if (!p) return w;
                 const nw = Object.assign({}, w);
-                if (at) nw.at = at;
-                else delete nw.at;
+                let diff = false;
+                for (const [k, v] of Object.entries(p)) {
+                    if (v === undefined) continue;
+                    if (v === null) {
+                        if (k in nw) {
+                            delete nw[k];
+                            diff = true;
+                        }
+                    } else if (JSON.stringify(nw[k]) !== JSON.stringify(v)) {
+                        nw[k] = v;
+                        diff = true;
+                    }
+                }
+                if (!diff) return w;
+                changed = true;
                 return nw;
             });
             if (!changed) return c;
@@ -2418,19 +2929,18 @@
 
     // Words moved in Resolve's viewer: reads the Text+ Centers of the Whip caption at Resolve's
     // playhead (a delivered one, or the test one) and keeps every word that moved as a place of its
-    // own. A delivered caption is matched by its place on its track, like Modify existing; the test
-    // caption is the one shown here.
+    // own. A delivered caption is matched by its place among the timeline's captions, like Modify
+    // existing; the test caption is the one shown here.
     async function whipFromResolve() {
         const tl = timeline();
         if (!tl || !S.data.captions[S.pvIdx]) return;
         const before = S.data.captions;
         try {
-            const track = S.deliverMode === 'modify' ? S.modTrack : S.data.track;
-            const got = (await call('whipPositions', { track: Number.isInteger(track) ? track : null })) || {};
+            const got = (await call('whipPositions', { ids: deliveredIds() })) || {};
             if (S.data.captions !== before) return; // the captions changed meanwhile
             const delivered = Number.isInteger(got.index);
             if (delivered && (got.count !== before.length || got.index < 0)) {
-                flash(t('err.countMismatch', { track: got.track, have: got.count, want: before.length }), true);
+                flash(t('err.countMismatch', { have: got.count, want: before.length }), true);
                 return;
             }
             const i = delivered ? got.index : S.pvIdx;
@@ -2453,15 +2963,47 @@
                 flash(t('err.positionsRead'), true);
                 return;
             }
-            const placed = whipLayout(words, i, L, tl.width, tl.height);
+            const W = tl.width;
+            const H = tl.height;
+            const placed = whipLayout(words, i, L, W, H);
+            // The words at the pattern's size and directions: Word N Size over theirs is the size
+            // given by hand, a Word N In/Out other than theirs a direction of the word's own.
+            const base = whipLayout(words.map((w) => Object.assign({}, w, { scale: null, dir: null })), i, L, W, H);
+            const sizes = Array.isArray(got.sizes) ? got.sizes : [];
+            const angles = Array.isArray(got.angles) ? got.angles : [];
+            const deg = (a) => ((Math.round(a) % 360) + 360) % 360;
+            const turned = (a, b) => Math.abs(((a - b + 540) % 360) - 180) >= 0.5;
             const moved = new Map();
             origins.forEach((o, k) => {
-                if (!o) return;
-                const at = Core.whip.fromTextPlus(o, placed[k], tl.width, tl.height);
-                // Words left where the comp put them stay with the pattern.
-                if (Math.abs(at.x - placed[k].cx / tl.width) > 0.0015 || Math.abs(at.y - placed[k].cy / tl.height) > 0.0015) {
-                    moved.set(words[k].index, { x: round4(at.x), y: round4(at.y) });
+                const patch = {};
+                let scale = Core.whip.wordScale(words[k]);
+                const size = Number(sizes[k]);
+                if (sizes[k] != null && isFinite(size) && size > 0) {
+                    const r = Math.round(Core.whip.wordScale({ scale: size / Core.whip.textPlus(base[k], W, H).size }) * 100) / 100;
+                    if (Math.abs(r - scale) >= 0.01) {
+                        patch.scale = r === 1 ? null : r;
+                        scale = r;
+                    }
                 }
+                if (o) {
+                    // Text+ grows about its Center: the ink's centre for the size it has now.
+                    const b = base[k];
+                    const at = Core.whip.fromTextPlus(o, Object.assign({}, b, { asc: b.asc * scale, desc: b.desc * scale, fasc: b.fasc * scale, fdesc: b.fdesc * scale }), W, H);
+                    // Words left where the comp put them stay with the pattern.
+                    if (Math.abs(at.x - placed[k].cx / W) > 0.0015 || Math.abs(at.y - placed[k].cy / H) > 0.0015) patch.at = { x: round4(at.x), y: round4(at.y) };
+                }
+                const ang = angles[k] || {};
+                const dir = Object.assign({}, Core.whip.wordDir(words[k]));
+                let aimed = false;
+                for (const key of ['in', 'out']) {
+                    const a = ang[key];
+                    if (a == null || !isFinite(a) || !turned(a, placed[k][key])) continue;
+                    aimed = true;
+                    if (turned(a, base[k][key])) dir[key] = deg(a);
+                    else delete dir[key];
+                }
+                if (aimed) patch.dir = dir.in == null && dir.out == null ? null : Object.assign(dir.in == null ? {} : { in: dir.in }, dir.out == null ? {} : { out: dir.out });
+                if (Object.keys(patch).length) moved.set(words[k].index, patch);
             });
             if (!moved.size) {
                 flash(t('whip.takenNone'));
@@ -2476,7 +3018,7 @@
 
     // Every moved word, in every caption, back in its pattern.
     function whipResetPlaces() {
-        commitPlaces(withPlaces((ci, wi, w) => (w.at ? null : undefined)));
+        commitPlaces(withPlaces((ci, wi, w) => (w.at || w.scale || w.dir ? { at: null, scale: null, dir: null } : undefined)));
         flash(t('whip.resetDone'));
     }
 
@@ -2548,11 +3090,12 @@
         if (st) motionPreview(cap.firstChild, L, Math.max(1200, spans.length * 550));
         const guide = portrait && L.guide ? h('img', { class: 'pv-guide', src: 'assets/guide-9x16.svg', alt: '' }) : null;
         const warn = h('div', { class: 'pv-warn', role: 'alert', hidden: true }, t('de.overflow'));
-        const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px` },
-            h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }), guide, cap, warn);
-        // Emphasized words keep their own colour, so a caption made only of them won't change.
+        // Notes about what the preview shows: its tooltip. Emphasized words keep their own colour,
+        // so a caption made only of them won't change; a template is approximated.
         const allEmph = words.length && words.every((w) => w.emph);
-        const emphNote = L.color && !bin && allEmph ? h('p', { class: 'hint', style: 'margin:0;text-align:center' }, t('de.emphKeepsColor')) : null;
+        const about = [styleRef().source === 'bin' ? t('de.binPreview') : null, L.color && !bin && allEmph ? t('de.emphKeepsColor') : null].filter(Boolean).join('\n');
+        const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px`, title: about || null },
+            h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }), guide, cap, warn);
         // Once laid out, flag a caption that runs past the frame edges.
         setTimeout(() => {
             if (!frame.isConnected || kept) return;
@@ -2562,7 +3105,7 @@
             warn.hidden = !over;
             frame.classList.toggle('over', over);
         }, 30);
-        const wrap = h('div', { class: 'pv-wrap' }, frame, emphNote);
+        const wrap = h('div', { class: 'pv-wrap' }, frame);
         wrap.pvTimer = timer;
         return wrap;
     }
@@ -2580,10 +3123,33 @@
             } }, t('de.tracksRetry')));
     }
 
-    function trackOptions(onlyOurs) {
-        const list = (S.tracks || []).filter((tr) => !onlyOurs || tr.ours > 0);
-        const opts = list.map((tr) => [tr.index, `V${tr.index} · ${tr.name}${tr.ours ? ' · ' + t('de.ours', { n: tr.ours }) : ''}`]);
-        return onlyOurs ? opts : [['new', t('de.newTrack')]].concat(opts);
+    // Deliver's two modes: New captions ('create') and Modify existing ('modify').
+    function setDeliverMode(v) {
+        S.deliverMode = v;
+        S.message = null;
+        renderScreen();
+        renderFooter();
+    }
+
+    // Where new captions can go.
+    function trackOptions() {
+        return [['new', t('de.newTrack')]].concat((S.tracks || []).map((tr) => [tr.index, `V${tr.index} · ${tr.name}${tr.ours ? ' · ' + t('de.ours', { n: tr.ours }) : ''}`]));
+    }
+
+    // The timeline's captions: one set, on whichever tracks they sit (owner, 2026-12-04: "lo que
+    // hay de clips es lo que hay de subtítulos"; resolve.js captionSet). { n, tracks: "V4, V5" }
+    // from the track list, or null while it isn't known.
+    function captionsHere() {
+        if (!Array.isArray(S.tracks)) return null;
+        const list = S.tracks.filter((x) => x.ours > 0);
+        return { n: list.reduce((a, x) => a + x.ours, 0), tracks: list.map((x) => `V${x.index}`).join(', ') };
+    }
+
+    // The delivered clips' ids (caption order), while they're this timeline's.
+    function deliveredIds() {
+        const d = S.data.delivered;
+        if (!d || !Array.isArray(d.ids) || !d.ids.length) return null;
+        return d.timelineId && S.key && S.key.split('|')[1] !== d.timelineId ? null : d.ids;
     }
 
     // A Deliver section heading with a reset button that puts just that section's settings back
@@ -2623,8 +3189,7 @@
                     .concat([{ group: t('se.builtins'), options: Core.builtins.BUILTINS.map((p, i) => [`b${i}`, presetName(p)]) }]), '', (v) => {
                     if (v) applyPreset(v[0] === 'b' ? Core.builtins.BUILTINS[Number(v.slice(1))] : saved[Number(v.slice(1))]);
                 })),
-            bin ? checkbox('keepTpl', t('de.keepTemplate'), L.keepTemplate, (v) => setLook({ keepTemplate: v })) : null,
-            bin ? h('p', { class: 'hint', style: 'margin-top:4px' }, t(kept ? 'de.fromTemplateKept' : 'de.fromTemplate')) : null,
+            bin ? checkbox('keepTpl', t('de.keepTemplate'), L.keepTemplate, (v) => setLook({ keepTemplate: v }), tip(t(kept ? 'de.fromTemplateKept' : 'de.fromTemplate'))) : null,
             bin ? null : h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'lkFont' }, t('ed.font')),
                 select('lkFont', fontChoices(L.font, t('de.styleDefault')), L.font, (v) => setLook({ font: v, fontStyle: '' }))),
             !bin && L.font && (stylesOf(L.font) || []).length > 1
@@ -2669,9 +3234,8 @@
         const set = (patch) => setLook({ hook: Object.assign({}, k, patch) });
         return [
             resetSection(t('de.hook'), ['hook']),
-            checkbox('hookOn', t('de.hookOn'), k.on, (v) => set({ on: v })),
+            checkbox('hookOn', t('de.hookOn'), k.on, (v) => set({ on: v }), tip(t('de.hookHint'))),
             k.on ? [
-                h('p', { class: 'hint', style: 'margin-top:2px' }, t('de.hookHint')),
                 slider('hookSize', t('de.hookSize'), 100, 200, 5, Math.round(k.size * 100), (v) => livePreview({ hook: Object.assign(k, { size: v / 100 }) }), saveSettings, '%'),
                 h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.hookColor')),
                     colorSwatches(HOOK_COLORS, k.color, (col) => set({ color: col }), t('de.hookColor'), false)),
@@ -2717,8 +3281,7 @@
         const whip = ref.id === 'whip';
         return [
             resetSection(t('de.motion'), whip ? ['fade'] : ['fade', 'tracking']),
-            checkbox('fadeOn', t('de.fadeOn'), f.on, (v) => setLook({ fade: Object.assign({}, f, { on: v }) })),
-            whip ? h('p', { class: 'hint', style: 'margin-top:2px' }, t('whip.fadeHint')) : null,
+            checkbox('fadeOn', t('de.fadeOn'), f.on, (v) => setLook({ fade: Object.assign({}, f, { on: v }) }), whip ? tip(t('whip.fadeHint')) : null),
             f.on ? [
                 slider('lkFadeIn', t('de.fadeIn'), 0, 30, 1, f.in, (v) => livePreview({ fade: Object.assign(f, { in: v }) }), saveSettings),
                 slider('lkFadeOut', t('de.fadeOut'), 0, 30, 1, f.out, (v) => livePreview({ fade: Object.assign(f, { out: v }) }), saveSettings),
@@ -2816,7 +3379,7 @@
         const live = (key) => (v) => livePreview({ whip: Object.assign({}, look().whip, { [key]: v }) });
         const pattern = Core.whip.PATTERNS[w.pattern] || Core.whip.PATTERNS[Core.whip.DEFAULTS.pattern];
         const r = S.settings.rules;
-        const moved = S.data.captions.some((c) => c.words.some((x) => x.at));
+        const moved = S.data.captions.some((c) => c.words.some((x) => x.at || x.scale || x.dir));
         // [value, icon, name, what it does]: the name and what it does show on hover.
         const mode = ([v, icon, name, what]) => [v, whipIcon(icon, name), false, `${name}: ${what}`];
         return [
@@ -2834,6 +3397,8 @@
                 w.outMode, (v) => set({ outMode: v }), t('whip.out'))),
             w.outMode === 'fixed' ? angleDial('whOutAngle', t('whip.outAngle'), Math.round(w.outAngle), live('outAngle'), saveSettings) : null,
             slider('whDistance', t('whip.distance'), 0, 150, 1, w.distance, live('distance'), saveSettings),
+            // Unset, 3 times the distance (whip.outDistance); moved, a value of its own.
+            slider('whOutDistance', t('whip.outDistance'), 0, Core.whip.OUT_MAX, 1, Math.round(Core.whip.outDistance(Core.whip.settings(w))), live('outDistance'), saveSettings),
             slider('whInFrames', t('whip.inFrames'), 1, 20, 1, w.inFrames, live('inFrames'), saveSettings),
             slider('whOutFrames', t('whip.outFrames'), 1, 20, 1, w.outFrames, live('outFrames'), saveSettings),
             slider('whOvershoot', t('whip.overshoot'), 0, 30, 1, w.overshoot, live('overshoot'), saveSettings),
@@ -2848,9 +3413,8 @@
             w.pattern === 'tiers' ? h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('whip.accent')),
                 colorSwatches(BAR_COLORS, w.accent, (col) => set({ accent: col }), t('whip.accent'), true, t('whip.none'))) : null,
             api.whipPositions ? [
-                h('p', { class: 'hint', style: 'margin:10px 14px 6px' }, t('whip.moveHint')),
-                h('div', { class: 'pad stack' },
-                    h('button', { type: 'button', class: 'btn block', disabled: !!S.busy || !S.connected, title: t('whip.fromResolveTitle'), onclick: whipFromResolve }, t('whip.fromResolve')),
+                h('div', { class: 'pad stack', style: 'margin-top:8px' },
+                    h('button', { type: 'button', class: 'btn block', disabled: !!S.busy || !S.connected, title: t('whip.fromResolveTitle') + '\n\n' + t('whip.moveHint'), onclick: whipFromResolve }, t('whip.fromResolve')),
                     moved ? h('button', { type: 'button', class: 'btn block', onclick: whipResetPlaces }, t('whip.resetMoved')) : null)
             ] : moved ? h('div', { class: 'pad', style: 'margin-top:8px' },
                 h('button', { type: 'button', class: 'btn block', onclick: whipResetPlaces }, t('whip.resetMoved'))) : null
@@ -2921,12 +3485,7 @@
         // The preview keeps its place in the page (slot); once scrolled past, it moves into a band
         // stuck to the top of the screen, smaller, so it stays in sight while you change settings.
         const head = [
-            h('div', { class: 'pad', style: 'margin:14px 0 10px' }, seg([['create', t('de.create')], ['modify', t('de.modify')]], S.deliverMode, (v) => {
-                S.deliverMode = v;
-                S.message = null;
-                renderScreen();
-                renderFooter();
-            }, t('de.mode'))),
+            h('div', { class: 'pad', style: 'margin:14px 0 10px' }, seg([['create', t('de.create')], ['modify', t('de.modify')]], S.deliverMode, setDeliverMode, t('de.mode'))),
             // The preview section stays at the top while the settings scroll underneath it.
             h('div', { class: 'pv-sticky' }, h('div', { class: 'pv-tools' },
                 portrait
@@ -2944,26 +3503,27 @@
                     h('button', { type: 'button', class: 'linklike', style: 'margin-left:6px', onclick: () => { S.pvIdx = Core.timing.worstCase(caps); renderScreen(); } }, t('de.longest')))),
             S.renderWarn && L.guide ? note(t('de.guideRender'), 'err') : null,
             previewFrame(),
+            // Words moved here (or taken from Resolve), or other Edit changes: only those captions.
+            h('div', { id: 'edUpdate', class: 'pad', style: 'margin-top:8px' }, updateButton(true)),
             // Test and Live belong with the preview: what you see here, in Resolve's viewer.
             modify ? null : h('div', { class: 'pad', style: 'margin-top:8px' },
                 h('button', { type: 'button', class: 'btn block', disabled: !!S.busy, onclick: testCaption, title: t('de.testTitle') }, t('de.test'))),
-            modify ? null : h('div', { title: t('de.liveTitle') }, checkbox('liveView', t('de.live'), !!S.live, (v) => toggleLive(v)))),
-            styleRef().source === 'bin' ? h('p', { class: 'hint', style: 'margin-top:6px' }, t('de.binPreview')) : null
+            modify ? null : h('div', { title: t('de.liveTitle') }, checkbox('liveView', t('de.live'), !!S.live, (v) => toggleLive(v))))
         ];
 
         if (modify) {
             if (!S.bin && !S.binLoading && S.connected) setTimeout(scanBin, 0);
-            const tracks = trackOptions(true);
-            if (S.tracks && !tracks.length) return h('div', null, head, note(t('de.noneToModify')));
-            if (tracks.length && !tracks.some(([i]) => i === S.modTrack)) S.modTrack = tracks[0][0];
+            const here = captionsHere();
+            if (here && !here.n) return h('div', null, head, note(t('de.noneToModify')));
             const styles = window.STARTER_STYLES.map((s) => [`pack:${s.id}`, s.name])
                 .concat(binTemplates().map((b) => [`bin:${b.id}`, `${b.name} (${t('style.binShort')})`]));
             const ref = styleRef();
             return h('div', null, head,
-                section(t('de.target')),
-                renderCacheNote(),
-                h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'modTrack' }, t('de.track')),
-                    trackSlot(() => select('modTrack', tracks, S.modTrack, (v) => { S.modTrack = Number(v); renderFooter(); }))),
+                section(t('de.target'), t('de.modifyHint')),
+                // No track to choose: the captions are the timeline's, wherever they sit.
+                h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.captions')),
+                    trackSlot(() => h('span', null, t('de.onTimeline', { n: here.n, tracks: here.tracks })))),
+                removeRow(),
                 h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'modStyle' }, t('de.style')),
                     select('modStyle', styles, ref.source === 'pack' ? `pack:${ref.id}` : `bin:${ref.id}`, (v) => {
                         const [src, id] = v.split(':');
@@ -2980,17 +3540,15 @@
                         'aria-label': col, 'aria-pressed': String(L.emphColor === col), onclick: () => setLook({ emphColor: col })
                     })))) : null,
                 L.emphOn ? h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('ed.size')),
-                    seg([[1, '100%'], [1.15, '115%'], [1.3, '130%']], L.emphSize, (v) => setLook({ emphSize: v }), t('ed.size'))) : null,
-                h('p', { class: 'hint', style: 'margin-top:10px' }, t('de.modifyHint')));
+                    seg([[1, '100%'], [1.15, '115%'], [1.3, '130%']], L.emphSize, (v) => setLook({ emphSize: v }), t('ed.size'))) : null);
         }
 
         scheduleLive();
         return h('div', null, head,
             section(t('de.placement')),
-            renderCacheNote(),
             lastDeliveryRow(),
             h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'track' }, t('de.track')),
-                trackSlot(() => select('track', trackOptions(false), deliverTrack(), (v) => setDeliverTrack(v === 'new' ? 'new' : Number(v))))),
+                trackSlot(() => select('track', trackOptions(), deliverTrack(), (v) => setDeliverTrack(v === 'new' ? 'new' : Number(v))))),
             lookControls(),
             resetSection(t('de.timing'), ['fillGaps', 'maxGap', 'minFrames']),
             checkbox('fillGaps', t('de.fillGaps'), L.fillGaps, (v) => setLook({ fillGaps: v }), [
@@ -3042,6 +3600,14 @@
         return false;
     }
 
+    // Resolve 21.2 shows the Inspector controls of a comp imported in this session (every caption
+    // Deliver and Modify write) only once the project is closed and opened again (crash lab,
+    // 2026-12-03; 21.1 showed them at once). Said after each delivery, from 21.2 on.
+    function inspectorNote() {
+        const m = /^(\d+)\.(\d+)/.exec(String((S.ctx && S.ctx.version) || ''));
+        return m && (+m[1] > 21 || (+m[1] === 21 && +m[2] >= 2)) ? ' ' + t('de.reopenInspector') : '';
+    }
+
     async function deliverNow() {
         if (!(await fontsOk())) return;
         const L = look();
@@ -3053,16 +3619,21 @@
             });
             if (res.cancelled) flash(t('de.cancelled'));
             else {
+                renumber(res);
+                if (Array.isArray(res.testIds)) S.data.testIds = res.testIds;
                 S.data.track = res.track;
                 // What Undo last delivery takes back: exactly these clips (Resolve's undo can't).
+                // clips: the times they went out at, so Modify existing can tell Edit's retiming
+                // from clips moved by hand in Resolve (resolve.js modify).
                 S.data.delivered = {
                     track: res.track, count: res.placed, at: new Date().toISOString(), style: S.settings.style,
-                    ids: res.ids || [], newTrack: !!res.newTrack, replaced: res.replaced || 0, timelineId: S.key ? S.key.split('|')[1] : null
+                    ids: res.ids || [], newTrack: !!res.newTrack, replaced: res.replaced || 0, timelineId: S.key ? S.key.split('|')[1] : null, clips,
+                    lens: lengths(clips), ...placedSigs(clips)
                 };
                 S.undoAsk = false;
                 saveData();
                 noteRenderCache(res);
-                flash(t('de.done', { n: res.placed, track: res.track }));
+                flash(t('de.done', { n: res.placed, track: res.track }) + inspectorNote());
             }
         } catch (e) {
             flash(e.message, true);
@@ -3073,14 +3644,8 @@
     }
 
     // Whip captions are set to cache in the background, which needs the project's render cache on.
-    // Deliver and Modify report it; while it's off, this says so and turns it on (User).
-    function renderCacheNote() {
-        if (!S.cacheOff) return null;
-        return h('div', { class: 'pad stack', style: 'margin-bottom:8px' },
-            note(t('de.cacheOff')),
-            h('button', { type: 'button', class: 'btn block', disabled: !!S.busy || !S.connected, title: t('de.cacheOnTitle'), onclick: renderCacheOn }, t('de.cacheOn')));
-    }
-
+    // The header shows whether it is (the project's setting, read with the context, and what
+    // Deliver and Modify report); while it's off, a click turns it on (User).
     function noteRenderCache(res) {
         if (!res || res.cancelled || !('renderCache' in res)) return;
         S.cacheOff = res.renderCache === 'none';
@@ -3095,6 +3660,90 @@
             flash(e.message, true);
         }
         renderScreen();
+    }
+
+    // Light editing (owner, 2026-12-03): Whip captions play lighter while you edit, their motion
+    // blur off (about 3× faster to render: crash lab, FUSION-NOTES), and get it back before export.
+    // While it's on, every Whip caption the panel writes goes out light (compLook `light`); turning
+    // it on also lightens the timeline's Whip captions already there, turning it off ("Make final")
+    // gives them their blur back. Resolve's Deliver page brings a reminder (watchPage), and a render
+    // started meanwhile a warning.
+    async function lightOn() {
+        S.settings.lightEdit = true;
+        saveSettings();
+        S.lightAsk = 0;
+        // Resolve wouldn't switch any (blurSwitch): captions made light now couldn't be made final.
+        if ((await switchBlur(false)) === null) {
+            S.settings.lightEdit = false;
+            saveSettings();
+            renderScreen();
+        }
+    }
+
+    async function makeFinal() {
+        S.lightAsk = 0;
+        if (await switchBlur(true)) {
+            S.settings.lightEdit = false;
+            saveSettings();
+            renderScreen();
+        }
+    }
+
+    // Turns the timeline's Whip captions' motion blur on (final) or off (light). True if all went,
+    // false if some didn't (or the panel was busy), null if Resolve refused.
+    async function switchBlur(on) {
+        if (S.busy) return false;
+        S.busy = { since: Date.now() };
+        S.message = null;
+        renderScreen();
+        renderFooter();
+        let ok = false;
+        try {
+            const res = await call('whipBlur', on);
+            ok = !res.failed && !res.cancelled;
+            const text = t(on ? 'de.madeFinal' : 'de.lightDone', { n: res.changed });
+            flash(res.failed ? `${text} ${t('de.blurFailed', { n: res.failed })}` : text, !!res.failed);
+        } catch (e) {
+            flash(e.message, true);
+            ok = null;
+        } finally {
+            S.busy = null;
+            renderScreen();
+            renderFooter();
+        }
+        return ok;
+    }
+
+    // While light editing is on: once a second, which page Resolve shows. Turning to Deliver with
+    // light captions on the timeline brings the panel's "Make final" (and flashes its taskbar
+    // button: it may be behind Resolve). Off, it costs nothing.
+    let lastPage = null;
+    let pageBusy = false;
+    async function watchPage() {
+        if (!lightEditing() || !S.connected || S.busy || pageBusy || !api.page) {
+            if (!lightEditing()) lastPage = null;
+            return;
+        }
+        pageBusy = true;
+        try {
+            const page = await call('page');
+            if (page === 'deliver' && lastPage !== 'deliver') {
+                const n = await call('lightCount');
+                if (n > 0) {
+                    S.lightAsk = n;
+                    renderFooter();
+                    if (api.attention) api.attention();
+                }
+            } else if (page !== 'deliver' && S.lightAsk) {
+                S.lightAsk = 0;
+                renderFooter();
+            }
+            lastPage = page;
+        } catch (e) {
+            // The next tick tries again; connection problems show in the header.
+        } finally {
+            pageBusy = false;
+        }
     }
 
     // The last delivery on this timeline, with Undo (asks first, in place).
@@ -3133,7 +3782,7 @@
         try {
             const res = await call('undoDelivery', { track: d.track, ids: d.ids, newTrack: d.newTrack, timelineId: d.timelineId });
             delete S.data.delivered;
-            if (res.trackRemoved && S.data.track === d.track) S.data.track = null;
+            renumber(res);
             saveData();
             flash(t(res.trackRemoved ? 'de.undoneTrack' : 'de.undone', { n: res.removed, track: d.track }));
         } catch (e) {
@@ -3151,17 +3800,256 @@
         }
     }
 
+    // Deliver's Apply on Modify existing, and Edit's Update when the list no longer matches the
+    // timeline's captions clip for clip. Those are found on whichever tracks they sit (by the
+    // delivered ids where known): no track to choose.
     async function modifyNow() {
         if (!(await fontsOk())) return;
         startProgress(S.data.captions.length);
+        const ids = deliveredIds();
+        const d = ids ? S.data.delivered : null;
+        const clips = finalClips();
         try {
-            const res = await call('modify', { track: S.modTrack, captions: withDrift(S.data.captions).map(whipCaption), clips: finalClips(), look: compLook(), styleRef: styleRef() });
+            const res = await call('modify', {
+                captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: styleRef(),
+                sent: d ? d.clips || null : null, ids, clipColor: look().clipColor || null
+            });
             noteRenderCache(res);
-            flash(res.cancelled ? t('de.cancelledModify') : t('de.updated', { n: res.updated, track: res.track }));
+            renumber(res);
+            if (!res.cancelled) {
+                // What the list now matches on the track (and, replaced, which clips Undo takes back).
+                if (res.replaced) {
+                    S.data.delivered = {
+                        track: res.track, count: res.updated, at: new Date().toISOString(), style: S.settings.style,
+                        ids: res.ids || [], newTrack: !!res.newTrack, replaced: res.before || 0, timelineId: S.key ? S.key.split('|')[1] : null, clips,
+                        lens: lengths(clips), ...placedSigs(clips)
+                    };
+                } else if (d) {
+                    // Each caption is now built for its clip as it sits (stretched by hand or not).
+                    Object.assign(d, { clips, lens: lengths(Array.isArray(res.placed) ? res.placed : clips) }, placedSigs(clips));
+                    // Whip captions placed afresh where they were (resolve.js freshClips): new ids.
+                    if (Array.isArray(res.ids)) d.ids = res.ids;
+                }
+                saveData();
+            }
+            flash(res.cancelled ? t('de.cancelledModify')
+                : (res.replaced ? t('de.replacedModify', { n: res.updated, was: res.before, track: res.track }) : t('de.updated', { n: res.updated })) + inspectorNote());
         } catch (e) {
             flash(e.message, true);
         } finally {
             endProgress();
+            // Replaced captions change the counts, and the timeline may have changed under the panel
+            // (a track deleted, captions removed by hand): the screen and the button follow it.
+            loadTracks();
+        }
+    }
+
+    // ------------------------------------------------------------ Edit → Update
+
+    // What each caption was placed with, short (FNV-1a): its words and clip, and the look as a whole.
+    // Edit's Update compares them with the list now to find the captions changed since.
+    function sig(text) {
+        let x = 0x811c9dc5;
+        for (let i = 0; i < text.length; i++) x = Math.imul(x ^ text.charCodeAt(i), 0x01000193);
+        return (x >>> 0).toString(36);
+    }
+
+    function lookSig() {
+        // Light editing is switched on the timeline as a whole (switchBlur), not a change to send.
+        return sig(JSON.stringify([styleRef(), Object.assign({}, compLook(), { light: undefined, cache: undefined }), look().hook || null]));
+    }
+
+    function placedSigs(clips) {
+        return { lookSig: lookSig(), sigs: S.data.captions.map((c, i) => sig(JSON.stringify([c, clips[i]]))) };
+    }
+
+    // The captions to update, wherever they sit: { idx } (those that changed), { all } (another
+    // count, or another look: Modify existing does it), or null.
+    function editChanges() {
+        const d = S.data.delivered;
+        if (!d || !Array.isArray(d.sigs) || !S.data.captions.length) return null;
+        if (d.timelineId && S.key && S.key.split('|')[1] !== d.timelineId) return null;
+        // Still on the timeline: by id where that's known (on any track), else by the track list.
+        const where = placedTimesNow();
+        const here = captionsHere();
+        if (where ? !where.some(Boolean) : here && !here.n) return null;
+        const now = placedSigs(finalClips());
+        if (now.sigs.length !== d.sigs.length || now.lookSig !== d.lookSig) return { all: true };
+        const idx = [];
+        const placed = where && where.length === S.data.captions.length ? where : null;
+        const lens = builtLens(d);
+        now.sigs.forEach((s, i) => {
+            // Also a clip stretched or trimmed by hand since its caption was built (timing.refit).
+            const p = placed && placed[i];
+            if (s !== d.sigs[i] || (p && lens[i] != null && p.end - p.start !== lens[i])) idx.push(i);
+        });
+        return idx.length ? { idx } : null;
+    }
+
+    function lengths(clips) {
+        return clips.map((c) => (c ? c.end - c.start : null));
+    }
+
+    // The length each delivered caption's animation was built for (deliveries before 0.2.27: its clip).
+    function builtLens(d) {
+        return Array.isArray(d.lens) ? d.lens : lengths(d.clips || []);
+    }
+
+    // Where the delivered clips sit in Resolve now ({ track, start, end } or null, by caption), read
+    // by id on any track: a caption moved up a track and stretched by hand is still found.
+    // True when that made them another track's (delivered.track follows them).
+    async function loadPlaced() {
+        const d = S.data.delivered;
+        if (!d || !Array.isArray(d.ids) || !d.ids.length || !S.connected || (d.timelineId && S.key && S.key.split('|')[1] !== d.timelineId)) {
+            S.placed = null;
+            return false;
+        }
+        try {
+            S.placed = { ids: d.ids.join('|'), times: await call('placedTimes', d.ids) };
+        } catch (e) {
+            S.placed = null;
+            return false;
+        }
+        // The captions' track is where most of them are now: deleting a track below renumbers it
+        // (owner, 2026-12-04: delivered to V5, his captions then on V2 and one stretched on V3, and
+        // no Update button, the panel still looking on V5).
+        const count = new Map();
+        for (const p of S.placed.times) if (p) count.set(p.track, (count.get(p.track) || 0) + 1);
+        let track = d.track;
+        for (const [k, n] of count) if (n > (count.get(track) || 0)) track = k;
+        if (track === d.track) return false;
+        d.track = track;
+        saveData();
+        return true;
+    }
+
+    // The tracks the delivered clips are on now, "2,4" (to see one moved to another).
+    function placedTracks() {
+        const times = placedTimesNow();
+        return times ? [...new Set(times.filter(Boolean).map((p) => p.track))].sort((a, b) => a - b).join(',') : '';
+    }
+
+    // S.placed's times while they're for the delivered clips.
+    function placedTimesNow() {
+        const d = S.data.delivered;
+        const p = S.placed;
+        return d && p && Array.isArray(d.ids) && p.ids === d.ids.join('|') ? p.times : null;
+    }
+
+    // The same while the list still has as many captions (one time per caption).
+    function placedNow() {
+        const times = placedTimesNow();
+        return times && times.length === S.data.captions.length ? times : null;
+    }
+
+    // The button beside Undo/Redo, while there's something to update.
+    // block: Deliver's, under the preview, saying what it does.
+    function updateButton(block) {
+        const ch = editChanges();
+        if (!ch) return null;
+        const n = ch.all ? S.data.captions.length : ch.idx.length;
+        if (block) {
+            return h('button', {
+                type: 'button', class: 'btn block primary', disabled: !!S.busy || !S.connected,
+                title: ch.all ? t('ed.updateAllTitle') : t('ed.updateTitle', { n }),
+                onclick: updateNow
+            }, ch.all ? t('de.updateAll') : t('de.updateSome', { n }));
+        }
+        return h('button', {
+            type: 'button', class: 'btn small primary', disabled: !!S.busy || !S.connected,
+            title: ch.all ? t('ed.updateAllTitle') : t('ed.updateTitle', { n }),
+            onclick: updateNow
+        }, ch.all ? t('ed.updateAll') : t('ed.update', { n }));
+    }
+
+    // Spelling changes don't redraw the screen (the field keeps its focus): the button alone follows.
+    function refreshUpdate() {
+        const slot = $('edUpdate');
+        if (slot) slot.replaceChildren(...[updateButton(S.screen === 'deliver')].filter(Boolean));
+    }
+
+    async function updateNow() {
+        const ch = editChanges();
+        if (!ch) return;
+        if (ch.all) return modifyNow();
+        if (!(await fontsOk())) return;
+        const d = S.data.delivered;
+        const clips = finalClips();
+        const caps = withDrift(S.data.captions);
+        const changes = ch.idx.map((i) => ({ index: i, caption: whipCaption(caps[i], i), clip: clips[i] }));
+        startProgress(changes.length);
+        let fallback = false;
+        try {
+            const res = await call('update', { changes, sent: d.clips || null, ids: d.ids || null, look: compLook(), styleRef: styleRef(), clipColor: look().clipColor || null });
+            if (res.fallback) fallback = true;
+            else {
+                noteRenderCache(res);
+                renumber(res);
+                // Retimed captions are new clips: Undo last delivery takes those back now.
+                for (const [was, now] of res.swapped || []) {
+                    const k = (d.ids || []).indexOf(was);
+                    if (k >= 0) d.ids[k] = now;
+                }
+                // What each updated caption is built for now: its clip as it sits, or Edit's new time.
+                const lens = builtLens(d).slice();
+                for (const [i, p] of res.placed || []) lens[i] = p.end - p.start;
+                d.lens = lens;
+                d.clips = clips;
+                if (!res.cancelled) Object.assign(d, placedSigs(clips));
+                saveData();
+                flash((res.cancelled ? t('de.cancelledModify') : t('ed.updated', { n: res.updated })) + inspectorNote());
+            }
+        } catch (e) {
+            flash(e.message, true);
+        } finally {
+            endProgress();
+            if (!fallback) loadTracks();
+        }
+        // The timeline's captions no longer match the list clip for clip (clips deleted or added in
+        // Resolve, or something in the way of a retimed caption): the whole list goes, as Modify
+        // existing does.
+        if (fallback) await modifyNow();
+    }
+
+    // Modify existing → Remove: the timeline's captions off, on every track (asks first, in place).
+    function removeRow() {
+        const here = captionsHere();
+        if (!here || !here.n) return null;
+        if (!S.removeAsk) {
+            return h('div', { class: 'row' }, h('span', { class: 'lbl' }),
+                h('button', { type: 'button', class: 'btn small', title: t('de.removeTitle'), disabled: !!S.busy, onclick: () => {
+                    S.removeAsk = true;
+                    renderScreen();
+                } }, t('de.remove', { n: here.n })));
+        }
+        return h('div', { class: 'pad stack', style: 'margin-bottom:8px' },
+            note(t('de.removeAsk', { n: here.n, tracks: here.tracks })),
+            h('div', { style: 'display:flex;gap:8px' },
+                h('button', { type: 'button', class: 'btn danger', disabled: !!S.busy, onclick: removeNow }, t('de.removeYes')),
+                h('button', { type: 'button', class: 'btn', onclick: () => {
+                    S.removeAsk = false;
+                    renderScreen();
+                } }, t('de.cancel'))));
+    }
+
+    async function removeNow() {
+        S.removeAsk = false;
+        S.busy = { since: Date.now() };
+        renderFooter();
+        try {
+            const res = await call('removeCaptions', { ids: deliveredIds() });
+            // Undo last delivery has nothing left to take back.
+            delete S.data.delivered;
+            renumber(res);
+            saveData();
+            flash(t(res.trackRemoved ? 'de.removedTrack' : 'de.removed', { n: res.removed }));
+        } catch (e) {
+            flash(e.message, true);
+        } finally {
+            S.busy = null;
+            renderScreen();
+            renderFooter();
+            loadTracks();
         }
     }
 
@@ -3180,15 +4068,22 @@
             };
         }
         if (S.deliverMode === 'modify') {
-            const tr = (S.tracks || []).find((x) => x.index === S.modTrack);
+            // With no captions on the timeline (a copied timeline, captions deleted) the way on is
+            // New captions, not a dead Apply.
+            const here = captionsHere();
+            if (here && !here.n) {
+                return { msg: '', actions: [primary(t('de.toCreate'), () => setDeliverMode('create'), !!S.busy)] };
+            }
             return {
-                msg: tr ? t('de.onTrack', { n: tr.ours, track: tr.index }) : '',
-                actions: [primary(t('de.apply', { n: caps }), modifyNow, !caps || !tr || !!S.busy)]
+                msg: here ? t('de.onTimeline', { n: here.n, tracks: here.tracks }) : '',
+                actions: [primary(t('de.apply', { n: caps }), () => modifyNow(), !caps || !here || !!S.busy)]
             };
         }
         const track = deliverTrack();
+        // One set of captions per timeline: new ones take the place of those there (resolve.js deliver).
+        const here = captionsHere();
         return {
-            msg: t('tr.captions', { n: caps }),
+            msg: here && here.n ? t('de.replacesSet', { n: here.n }) : t('tr.captions', { n: caps }),
             actions: [primary(track === 'new' ? t('de.addNew', { n: caps }) : t('de.addTo', { n: caps, track }), deliverNow, !caps || !!S.busy)]
         };
     }
@@ -3201,6 +4096,7 @@
         renderFooter();
         try {
             const res = await call('deliverTest', { caption: whipCaption(withDrift([S.data.captions[i]])[0], i), clip: finalClips()[i], look: compLook(), styleRef: S.settings.style, track });
+            tested(res);
             if (track === 'new') useMadeTrack(res.track);
             else loadTracks();
             flash(t('de.tested', { n: i + 1, track: res.track }));
@@ -3257,8 +4153,9 @@
         try {
             const res = await call('deliverTest', opts);
             liveKey = key;
-            if (track === 'new') {
-                // Later updates go to the track it made, not a new one each time.
+            tested(res);
+            if (track === 'new' || res.tidied) {
+                // Later updates go to the track it made (or the same one, renumbered), not a new one each time.
                 useMadeTrack(res.track);
                 liveKey = null;
             }
@@ -3443,8 +4340,7 @@
                 }
             }, icon('copy', 15)));
         return [
-            section(t('se.presets')),
-            h('p', { class: 'hint', style: 'margin:0 14px 8px' }, t('se.presetsHint')),
+            section(t('se.presets'), t('se.presetsHint')),
             h('div', { class: 'sub-head' }, t('se.yourPresets')),
             S.presets === null ? h('div', { class: 'busy pad' }, h('span', { class: 'spinner' }))
                 : h('div', { class: 'pad stack' }, list.length ? list.map(row) : h('p', { class: 'hint', style: 'margin:0' }, t('se.noPresets'))),
@@ -3528,8 +4424,7 @@
         out.push(checkbox('updAuto', t('up.auto'), S.settings.updateCheck !== false, (v) => {
             S.settings.updateCheck = v;
             saveSettings();
-        }));
-        out.push(h('p', { class: 'hint', style: 'margin:0 14px 8px' }, t('up.autoHint')));
+        }, tip(t('up.autoHint'))));
         if (installed) {
             out.push(h('div', { class: 'pad', style: 'margin-top:6px' }, u.ask
                 ? h('div', { class: 'stack' },
@@ -3579,8 +4474,7 @@
                 S.settings.spellCheck = v;
                 saveSettings();
             }),
-            section(t('se.guide')),
-            h('p', { class: 'hint', style: 'margin:0 14px 8px' }, t('se.guideHint')),
+            section(t('se.guide'), t('se.guideHint')),
             h('div', { class: 'pad' }, h('button', { type: 'button', class: 'btn', onclick: () => call('openGuide').catch((e) => flash(e.message, true)) }, t('se.guide'))),
             section(t('se.data')),
             h('div', { class: 'pad' }, h('code', { style: 'font-family:var(--mono);font-size:11.5px;color:#c4c4cc;word-break:break-all' }, S.appInfo.dataDir || '')),
@@ -3625,7 +4519,20 @@
             if (api.setOnTop) call('setOnTop', S.settings.onTop).catch(() => {});
             renderHeader();
         });
-        window.addEventListener('focus', () => refresh(true));
+        window.addEventListener('focus', () => {
+            refresh(true);
+            // Back from Resolve, where a caption may have been stretched or trimmed by hand.
+            if (S.screen === 'edit' || S.screen === 'deliver') {
+                const tracks = placedTracks();
+                loadPlaced().then((moved) => {
+                    // One moved to another track: on Deliver the track list follows (its count of the
+                    // timeline's captions).
+                    if (S.screen === 'deliver' && placedTracks() !== tracks) loadTracks();
+                    else if (moved) afterPointer(renderScreen);
+                    else refreshUpdate();
+                });
+            }
+        });
         document.addEventListener('keydown', (e) => {
             if (!e.ctrlKey || (S.screen !== 'edit' && S.screen !== 'deliver')) return;
             const tg = e.target;
@@ -3639,12 +4546,17 @@
             e.preventDefault();
         });
         setInterval(pollPlayhead, 300);
+        setInterval(pollPlaced, 500);
+        setInterval(watchPage, 1000);
         if (api.onRender) {
             api.onRender((p) => {
-                if (p.state !== 'start' || !p.guide) return;
-                S.renderWarn = true;
-                if (S.screen === 'deliver') renderScreen();
-                flash(t('de.guideRenderShort'), true);
+                if (p.state !== 'start') return;
+                if (p.guide) {
+                    S.renderWarn = true;
+                    if (S.screen === 'deliver') renderScreen();
+                }
+                const warn = [p.guide ? t('de.guideRenderShort') : '', p.light ? t('de.lightRender') : ''].filter(Boolean).join(' ');
+                if (warn) flash(warn, true);
             });
         }
         if (api.onProgress) {
