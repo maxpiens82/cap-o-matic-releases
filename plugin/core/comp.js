@@ -211,8 +211,10 @@
     // ------------------------------------------------------------ caption layout
 
     // Applies case/punctuation, drops words that end up empty, and lays the text out.
-    // Returns { text, words: [{ text, s, e, f, fe, emph, at }] } with s/e character offsets, f/fe
-    // the word's start and end frames relative to the clip, and `at` where a Whip word was dragged.
+    // Returns { text, words: [{ text, s, e, f, fe, emph, at, scale, dir, noAccent }] } with s/e character offsets,
+    // f/fe the word's start and end frames relative to the clip, `at` where a Whip word was dragged,
+    // scale and dir a Whip word's size and whip directions given by hand, and noAccent a Whip accent
+    // taken off it in Edit.
     function prepare(caption, clipStart, look) {
         const kept = [];
         let lineBreak = null;
@@ -220,7 +222,7 @@
             const t = textfx.apply(w.text, look.caseMode, look.strip);
             if (!t) return;
             if (caption.lineBreak != null && i >= caption.lineBreak && lineBreak == null && kept.length) lineBreak = kept.length;
-            kept.push({ text: t, f: Math.max(0, w.start - clipStart), fe: Math.max(0, w.end - clipStart), emph: w.emph || null, at: w.at || null });
+            kept.push({ text: t, f: Math.max(0, w.start - clipStart), fe: Math.max(0, w.end - clipStart), emph: w.emph || null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent });
         });
         let text = '';
         kept.forEach((w, i) => {
@@ -237,7 +239,8 @@
     // look: { style, width, height, size, x, y (0–100, from top-left), caseMode, strip,
     //         font, fontStyle, color (main text override), emphOverride: { color, size },
     //         accent, box, pop, dim (see tuned), outline: { on, color, width },
-    //         fade: { on, in, out (frames), rest (%) }, tracking: { on, from (%), over (% of the caption) } }
+    //         fade: { on, in, out (frames), rest (%) }, tracking: { on, from (%), over (% of the caption) },
+    //         whip (its settings), light (Whip: motion blur off while editing) }
     function build(caption, clip, look) {
         const style = tuned(look);
         if (style.mode === 'whip') return buildWhip(caption, clip, look);
@@ -545,7 +548,7 @@
         const fontStyle = look.fontStyle || (look.font ? styleFor(look.font) : DEFAULT_WEIGHT);
         const meta = caption.whip || {};
         const emphOf = (w) => (w.emph ? Object.assign({}, w.emph, look.emphOverride || {}) : null);
-        const placed = whip.layout(words.map((w) => ({ text: w.text, emph: emphOf(w), at: w.at })), {
+        const placed = whip.layout(words.map((w) => ({ text: w.text, emph: emphOf(w), at: w.at, scale: w.scale, dir: w.dir, noAccent: w.noAccent })), {
             whip: s, width: W, height: H, index: meta.index || 0,
             measure: (w, i) => (meta.metrics && meta.metrics[i]) || whip.estimate(w.text, (w.emph && w.emph.font) || font, s.spacing)
         });
@@ -587,7 +590,9 @@
             if (s.spacing) inputs.CharacterSpacing = 1 + s.spacing / 100 / SPACING_EM;
             if (p.tilt) inputs[FUSION.rotate] = p.tilt;
             // Motion blur on every word, set from W1's (published as Motion Blur and Shutter Angle).
-            const on = s.shutter > 0 ? 1 : 0;
+            // A light caption (look.light, Deliver's "Light editing") goes out with it off; the
+            // bridge names its comp LIGHT_COMP and turns it on for export (`whipBlur`).
+            const on = s.shutter > 0 && !look.light ? 1 : 0;
             const shutter = s.shutter || 180;
             Object.assign(inputs, {
                 [b.on]: i ? { value: on, expr: `W1.${b.on}` } : on, [b.quality]: BLUR_QUALITY,
@@ -596,19 +601,20 @@
             body += textTool(n, inputs);
 
             const d = p.dist / W;
+            const dOut = (p.outDist != null ? p.outDist : p.dist) / W;
             const k = keys[i];
             if (FUSION.chain) {
                 body += toolBlock(`${n}In`, FUSION.vector, { Origin: tp.center, Distance: { spline: `${n}InDist` }, Angle: p.in, ImageAspect: aspect }) +
                     spline(`${n}InDist`, k.in.map(([f, v]) => [f, v * d]), false) +
                     toolBlock(`${n}Out`, FUSION.vector, { Origin: { op: `${n}In`, src: FUSION.vectorOut }, Distance: { spline: `${n}OutDist` }, Angle: p.out, ImageAspect: aspect }) +
-                    spline(`${n}OutDist`, k.out.map(([f, v]) => [f, v * d]), false);
+                    spline(`${n}OutDist`, k.out.map(([f, v]) => [f, v * dOut]), false);
             } else {
                 // One Vector Result: the angle steps from in to out while the word rests (Distance 0).
                 // In a squeezed clip the in-whip finishes first and the out-whip follows it.
                 const step = Math.max(k.timing.outAt, k.timing.inAt + k.timing.inLen);
                 const shift = step - k.timing.outAt;
                 body += toolBlock(`${n}Path`, FUSION.vector, { Origin: tp.center, Distance: { spline: `${n}Dist` }, Angle: { spline: `${n}Angle` }, ImageAspect: aspect }) +
-                    spline(`${n}Dist`, k.in.filter(([f]) => f < step).concat(k.out.map(([f, v]) => [f + shift, v])).map(([f, v]) => [f, v * d]), false) +
+                    spline(`${n}Dist`, k.in.filter(([f]) => f < step).map(([f, v]) => [f, v * d]).concat(k.out.map(([f, v]) => [f + shift, v * dOut])), false) +
                     spline(`${n}Angle`, [[0, p.in], [step, p.out]], true);
             }
             body += spline(`${n}Fade`, k.opacity, false) + mergeTool(`Merge${i + 1}`, last, n, { Blend: { spline: `${n}Fade` } });
@@ -664,7 +670,17 @@
             const origin = keyed ? null : point(vector, 'Origin') || [0.5, 0.5];
             // The Transform scales about its Pivot and moves the pivot by Center's offset from the middle.
             const at = origin && origin.map((v, k) => pivot[k] + (v - pivot[k]) * size + (center[k] - 0.5));
-            words.push({ text: t[1].replace(/\\n/g, '\n').replace(/\\(.)/g, '$1'), center: at });
+            // The word's own Text+ Size (Word N Size in the Inspector), before the caption's Size;
+            // keyed: null, left alone. Fusion leaves out Text+'s default, 0.08.
+            const tp = own(`W${i}`);
+            const sizeKeyed = /\n\t*Size\s*=\s*Input\s*\{\s*SourceOp/.test(tp);
+            // Word N In and Out: the in and out Vectors' Angle (chained ones only; a keyed or stepped
+            // angle, or one Vector per word, is null). Fusion leaves out its default, 0.
+            const angle = (src) => (!src || /\n\t*Angle\s*=\s*Input\s*\{\s*SourceOp/.test(src) ? null : number(src, 'Angle', 0));
+            words.push({
+                text: t[1].replace(/\\n/g, '\n').replace(/\\(.)/g, '$1'), center: at, size: sizeKeyed ? null : number(tp, 'Size', 0.08),
+                in: angle(own(`W${i}In`)), out: angle(own(`W${i}Out`))
+            });
         }
         return words.length ? words : null;
     }

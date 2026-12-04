@@ -273,9 +273,7 @@
             hold: 12,
             layout(ws) {
                 const CX = 510, BW = 760, CY = 640, TOP_MIN = 240, MAX_H = 760, KEY_PX = 200, SMALL_PX = 66, GAP = 0.1;
-                const small = ws.map((w) => isConnector(w.text, w.chars));
-                // All small ("de la que"): the longest one carries the caption.
-                if (small.every(Boolean)) small[ws.reduce((b, w, i) => (w.chars > ws[b].chars ? i : b), 0)] = false;
+                const small = tiersSmall(ws);
                 const rowsOf = [];
                 ws.forEach((w, i) => {
                     const last = rowsOf[rowsOf.length - 1];
@@ -300,11 +298,7 @@
                     });
                     height *= k;
                 }
-                // The accent: the longest key word.
-                let accent = -1;
-                ws.forEach((w, i) => {
-                    if (!small[i] && (accent < 0 || w.chars > ws[accent].chars)) accent = i;
-                });
+                const accent = tiersAccent(ws, small);
                 const slots = new Array(ws.length);
                 let top = Math.max(TOP_MIN, CY - height / 2);
                 rowsOf.forEach((row, r) => {
@@ -336,6 +330,33 @@
         return CONNECTORS.has(t) || (chars || t.length) <= 2;
     }
 
+    // Hierarchy's small words; all small ("de la que"): the longest one carries the caption.
+    function tiersSmall(ws) {
+        const small = ws.map((w) => isConnector(w.text, w.chars));
+        if (small.every(Boolean)) small[ws.reduce((b, w, i) => (w.chars > ws[b].chars ? i : b), 0)] = false;
+        return small;
+    }
+
+    // Hierarchy's accent: the longest key word.
+    function tiersAccent(ws, small) {
+        let accent = -1;
+        ws.forEach((w, i) => {
+            if (!small[i] && (accent < 0 || w.chars > ws[accent].chars)) accent = i;
+        });
+        return accent;
+    }
+
+    // Which of a caption's placed words (texts with case and punctuation applied, empty ones
+    // dropped, as layout() gets them) the style paints in its accent colour, or -1. Edit shows it
+    // painted, so it can be taken off like any emphasis (owner, 2026-12-02: the yellow word of
+    // Jerarquía couldn't be removed). Only text decides it, never the font.
+    function accentIndex(texts, whip) {
+        const s = settings(whip);
+        if (s.pattern !== 'tiers' || !s.accent || !texts.length || texts.length > PATTERNS.tiers.maxWords) return -1;
+        const ws = texts.map((t) => ({ text: String(t), chars: [...String(t)].length }));
+        return tiersAccent(ws, tiersSmall(ws));
+    }
+
     // ------------------------------------------------------------ settings
 
     // look.whip. Angles in degrees (0° right, 90° up); frames at the timeline's rate.
@@ -345,6 +366,8 @@
     //                      'through' (on through, opposite the way it came)
     //   distance           how far a word whips, % of the frame width (of a 9:16 frame, scaled
     //                      with the pattern)
+    //   outDistance        how far it whips out, the same way; null = OUT_TIMES × distance (owner,
+    //                      2026-12-04: out-whips as far as the in ones barely moved, "they just switch off")
     //   inFrames, outFrames, overshoot (% past its place before it settles), stagger (frames
     //                      between the words' out-whips)
     //   shutter            motion blur, Text+'s shutter angle in degrees; 0 = none
@@ -354,9 +377,16 @@
     //   accent             the colour of a pattern's accent word (Hierarchy's longest key word), '' = none
     const DEFAULTS = {
         pattern: 'line', inMode: 'pattern', inAngle: 290, outMode: 'pattern', outAngle: 110,
-        distance: 22, inFrames: 6, outFrames: 5, overshoot: 4, stagger: 1, shutter: 180,
+        distance: 22, outDistance: null, inFrames: 6, outFrames: 5, overshoot: 4, stagger: 1, shutter: 180,
         scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: '', accent: ''
     };
+    // The out-whip's distance unless set: the in lands close, the out throws the word well away.
+    const OUT_TIMES = 3;
+    const OUT_MAX = 400;
+    // How far the words whip out (settings, filled in), % of the frame width.
+    function outDistance(s) {
+        return s.outDistance == null ? Math.min(OUT_MAX, OUT_TIMES * s.distance) : s.outDistance;
+    }
     const IN_MODES = ['pattern', 'fixed'];
     const OUT_MODES = ['pattern', 'fixed', 'back', 'through'];
 
@@ -367,13 +397,15 @@
     function settings(w) {
         const s = w && typeof w === 'object' ? w : {};
         const D = DEFAULTS;
+        const distance = num(s.distance, 0, 200, D.distance);
         return {
             pattern: PATTERN_IDS.includes(s.pattern) ? s.pattern : D.pattern,
             inMode: IN_MODES.includes(s.inMode) ? s.inMode : D.inMode,
             inAngle: num(s.inAngle, 0, 359, D.inAngle),
             outMode: OUT_MODES.includes(s.outMode) ? s.outMode : D.outMode,
             outAngle: num(s.outAngle, 0, 359, D.outAngle),
-            distance: num(s.distance, 0, 200, D.distance),
+            distance,
+            outDistance: s.outDistance == null ? null : num(s.outDistance, 0, OUT_MAX, null),
             inFrames: Math.round(num(s.inFrames, 1, 30, D.inFrames)),
             outFrames: Math.round(num(s.outFrames, 1, 30, D.outFrames)),
             overshoot: num(s.overshoot, 0, 50, D.overshoot),
@@ -402,9 +434,26 @@
         return { w1, l1: 0, asc1: 0.72, desc1: 0.02, fasc1: 0.95, fdesc1: 0.27 };
     }
 
-    // Where each word of a caption goes. words: [{ text, emph, at }] as placed (case and
-    // punctuation applied); `at` ({ x, y }, fractions of the frame from top left) is a place the
-    // editor dragged the word to. opts: { whip (look.whip), width, height (the timeline's frame),
+    // A word's size by hand, kept within reason; 1 when it has none.
+    const SCALE_MIN = 0.25;
+    const SCALE_MAX = 4;
+    function wordScale(w) {
+        const k = Number(w && w.scale);
+        return isFinite(k) && k > 0 ? Math.min(SCALE_MAX, Math.max(SCALE_MIN, k)) : 1;
+    }
+
+    // A word's whip directions given by hand: { in, out } in degrees (0–359, as the settings'
+    // angles), either one missing when the style decides it.
+    function wordDir(w) {
+        const d = w && w.dir;
+        const angle = (v) => (typeof v === 'number' && isFinite(v) ? ((Math.round(v) % 360) + 360) % 360 : null);
+        return { in: d ? angle(d.in) : null, out: d ? angle(d.out) : null };
+    }
+
+    // Where each word of a caption goes. words: [{ text, emph, at, scale, dir, noAccent }] as placed
+    // (case and punctuation applied); `at` ({ x, y }, fractions of the frame from top left) is a place
+    // the editor dragged the word to, `scale` a size given by hand (1 = as laid out) and `dir` its own
+    // whip directions (wordDir). opts: { whip (look.whip), width, height (the timeline's frame),
     // index (the caption's, for patterns that change from caption to caption), measure(word, i) →
     // the word's metrics per pixel of font size: w1 (width), l1 (left overhang), asc1/desc1 (ink
     // above/below the baseline), fasc1/fdesc1 (the font's line above/below it) }.
@@ -431,22 +480,27 @@
             const pxD = sl.px != null ? sl.px : Math.min(sl.maxPx * grow, sl.maxW / m.w1);
             const wD = m.w1 * pxD;
             const cxD = sl.align === 'left' ? sl.x + wD / 2 : sl.align === 'right' ? sl.x - wD / 2 : sl.x;
-            const px = pxD * fit;
+            // A size the editor gave the word by hand (`scale`, 1 = as laid out), about its centre.
+            const px = pxD * fit * wordScale(w);
             let cx = (W * s.x) / 100 + (cxD - DW / 2) * fit;
             let cy = (H * s.y) / 100 + (sl.y - DH / 2) * fit;
             if (w.at && isFinite(w.at.x) && isFinite(w.at.y)) {
                 cx = w.at.x * W;
                 cy = w.at.y * H;
             }
-            const into = s.inMode === 'fixed' ? s.inAngle : sl.in;
-            const out = { fixed: s.outAngle, back: into, through: into + 180 }[s.outMode];
-            // A pattern's accent word takes the accent colour, unless painted with the brush.
-            const emph = w.emph || (sl.accent && s.accent ? { color: s.accent } : null);
+            // A direction given to the word by hand (`dir`: in, out) wins over the style's; out 'back'
+            // and 'through' follow the word's own in.
+            const own = wordDir(w);
+            const into = own.in != null ? own.in : s.inMode === 'fixed' ? s.inAngle : sl.in;
+            const out = own.out != null ? own.out : { fixed: s.outAngle, back: into, through: into + 180 }[s.outMode];
+            // A pattern's accent word takes the accent colour, unless painted with the brush or the
+            // accent was taken off it in Edit (noAccent).
+            const emph = w.emph || (sl.accent && s.accent && !w.noAccent ? { color: s.accent } : null);
             return {
                 text: w.text, emph, px, width: m.w1 * px, l: m.l1 * px, cx, cy,
                 asc: m.asc1 * px, desc: m.desc1 * px, fasc: m.fasc1 * px, fdesc: m.fdesc1 * px,
                 in: wrap(into), out: wrap(out == null ? sl.out : out), tilt: sl.tilt || 0,
-                dist: (s.distance / 100) * DW * fit, lead: sl.lead != null && sl.lead < i ? sl.lead : i
+                dist: (s.distance / 100) * DW * fit, outDist: (outDistance(s) / 100) * DW * fit, lead: sl.lead != null && sl.lead < i ? sl.lead : i
             };
         });
     }
@@ -480,9 +534,10 @@
 
     // The frames of each word's whips, counted from the clip's first frame. starts: each word's
     // first frame there (words come in at least STEP frames apart). The out-whips take the clip's last frames, first word first, `stagger`
-    // apart, the last one gone on the clip's last frame; when the clip ends too soon after the
-    // last word lands (the next caption starts straight away) they shorten, then bunch up, never
-    // shorter than 2 frames. Returns [{ inAt, inLen, outAt, outLen }].
+    // apart, the last one gone on the clip's last frame. When the clip ends too soon after the last
+    // word lands (fast speech, the next caption straight after) the words leave together in one
+    // quick whip, as long as there's room for, never under 3 frames (owner, 2026-12-04: shortened
+    // and bunched 2-frame exits looked messy). Returns [{ inAt, inLen, outAt, outLen }].
     function timing(starts, clipLength, whip) {
         const s = settings(whip);
         const n = starts.length;
@@ -500,16 +555,22 @@
         const landed = Math.max(...ins.map((f) => f + inLen));
         const room = end - landed;
         if (outLen + st * (n - 1) > room) {
-            outLen = Math.max(Math.min(2, outLen), Math.min(outLen, room - st * (n - 1)));
-            if (outLen + st * (n - 1) > room) st = n > 1 ? Math.max(0, Math.floor((room - outLen) / (n - 1))) : 0;
+            st = 0;
+            outLen = Math.max(Math.min(MIN_OUT, outLen), Math.min(outLen, room));
+            // A word starting in the clip's last frames still comes in before they all go.
+            outLen = Math.min(outLen, Math.max(1, end - Math.max(...ins)));
         }
         outLen = Math.max(1, Math.min(outLen, end));
         const base = end - outLen - st * (n - 1);
         // A word that starts in the clip's last frames still shows before it goes.
-        return ins.map((inAt, i) => ({ inAt, inLen, outAt: Math.max(0, base + st * i, Math.min(inAt, end - outLen)), outLen }));
+        // outFull: the exit's length unsqueezed; a squeezed one runs only its first outLen frames.
+        const outFull = Math.max(outLen, s.outFrames);
+        return ins.map((inAt, i) => ({ inAt, inLen, outAt: Math.max(0, base + st * i, Math.min(inAt, end - outLen)), outLen, outFull }));
     }
     // The fewest frames between two words coming in.
     const STEP = 3;
+    // The shortest exit a squeezed caption gets.
+    const MIN_OUT = 3;
 
     // A frame where every word has landed and none has left yet (Test and Live in viewer park
     // Resolve's playhead there), counted from the clip's first frame.
@@ -533,40 +594,70 @@
     // Distance keys for one word as shares of its whip distance, one key a frame (linear between,
     // so the comp and the preview agree to the sub-frame motion blur samples).
     // In: the whole distance down to 0, overshooting past it when asked; out: 0 up to the whole
-    // distance, speeding up.
+    // distance, speeding up, but gently enough (power 1.5, not 2) to be seen moving from its first
+    // frame: squared, an 8-frame out-whip had gone a quarter of the way at half time.
     function inKeys(t, whip) {
         const over = settings(whip).overshoot / 100;
         const keys = [];
         for (let k = 0; k <= t.inLen; k++) keys.push([t.inAt + k, 1 - inProgress(k / t.inLen, over)]);
         return keys;
     }
+    // A squeezed exit (outLen short of outFull) keeps the whip's own speed: the word goes only the
+    // first, slow part of the way, and fades out over it (opacityKeys). Owner, 2026-12-04: the whole
+    // way in 3 frames was "a fast, abrupt end; horrendous".
     function outKeys(t) {
+        const full = Math.max(t.outLen, t.outFull || 0);
         const keys = [];
-        for (let k = 0; k <= t.outLen; k++) keys.push([t.outAt + k, (k / t.outLen) * (k / t.outLen)]);
+        for (let k = 0; k <= t.outLen; k++) keys.push([t.outAt + k, Math.round(Math.pow(k / full, 1.5) * 1e8) / 1e8]);
         return keys;
     }
 
     // Opacity keys for one word: fades in from its first frame to the rest opacity and out to
     // nothing as its out-whip ends. fade: look.fade ({ on, in, out, rest }); off: on and off cleanly.
-    function opacityKeys(t, fade) {
+    // group: { end, landed } for the whole caption (animate): the fade-out is the look's whole
+    // length, never shortened to the word's time on screen, and it never starts before every word
+    // has landed. Owner, 2026-12-02: each word faded over its own time on screen, so the first ones
+    // faded while the last were still coming in, too soon to be read.
+    // The fade-out is the fade-in's curve backwards, down to nothing as the word's own out-whip ends
+    // (owner, 2026-12-04). Timed to the caption's end instead, a word with staggered out-whips was
+    // cut off part way through it.
+    function opacityKeys(t, fade, group) {
         const on = fade && fade.on;
         const rest = on ? Math.min(100, Math.max(0, fade.rest == null ? 100 : fade.rest)) / 100 : 1;
         const end = t.outAt + t.outLen;
         // Starts too late to show at all (on or after the clip's last frame): never seen.
         if (end <= t.inAt) return [[0, 0]];
-        const span = Math.max(1, end - t.inAt);
         let fin = on ? Math.max(0, Math.round(fade.in || 0)) : 0;
         let fout = on ? Math.max(0, Math.round(fade.out || 0)) : 0;
-        if (fin + fout > span) {
-            const k = span / (fin + fout);
-            fin = Math.floor(fin * k);
-            fout = Math.floor(fout * k);
+        if (!group) {
+            const span = Math.max(1, end - t.inAt);
+            if (fin + fout > span) {
+                const k = span / (fin + fout);
+                fin = Math.floor(fin * k);
+                fout = Math.floor(fout * k);
+            }
         }
+        if (fout) {
+            fout = Math.min(fout, end);
+            if (group && group.landed != null) fout = Math.max(1, Math.min(fout, end - group.landed));
+        }
+        // A squeezed exit (timing: outFull) fades over all of it, fade on or off, even while the last
+        // word is still landing (the exit itself overlaps it then): the word never just stops being there.
+        if (group && t.outFull > t.outLen) fout = Math.max(fout, Math.min(t.outLen, end));
+        const from = end - fout;
+        // A word that comes in late fades in faster, to be fully there before it goes.
+        if (group && fout) fin = Math.min(fin, Math.max(0, from - t.inAt));
+        const rise = (x) => (fin ? rest * Math.min(1, Math.max(0, (x - t.inAt) / fin)) : x >= t.inAt ? rest : 0);
+        const fall = (x) => (x >= end ? 0 : fout ? rest * Math.min(1, Math.max(0, (end - x) / fout)) : rest);
+        const at = (x) => Math.round(Math.min(rise(x), fall(x)) * 1e8) / 1e8;
+        // Where the value turns: the fade-in, the fade-out (or the word's end, without one), and
+        // where a late word's fade-in meets its fade-out.
+        const frames = fin ? [t.inAt, t.inAt + fin] : [Math.max(0, t.inAt - 1), t.inAt];
+        if (fout) frames.push(from, end);
+        else frames.push(end - 1, end);
+        if (fin && fout && t.inAt + fin > from) frames.push(Math.round((t.inAt * fout + end * fin) / (fin + fout)));
         const keys = [];
-        if (fin) keys.push([t.inAt, 0], [t.inAt + fin, rest]);
-        else keys.push([Math.max(0, t.inAt - 1), t.inAt ? 0 : rest], [t.inAt, rest]);
-        if (fout) keys.push([end - fout, rest], [end, 0]);
-        else keys.push([end - 1, rest], [end, 0]);
+        for (const x of [...new Set(frames.filter((f) => f >= 0 && f <= end))].sort((a, b) => a - b)) keys.push([x, at(x)]);
         return keys;
     }
 
@@ -589,7 +680,7 @@
     function wordAt(p, t, keys) {
         if (t < keys.timing.inAt || t >= keys.timing.outAt + keys.timing.outLen) return null;
         const din = keysAt(keys.in, t) * p.dist;
-        const dout = t > keys.timing.outAt ? keysAt(keys.out, t) * p.dist : 0;
+        const dout = t > keys.timing.outAt ? keysAt(keys.out, t) * (p.outDist != null ? p.outDist : p.dist) : 0;
         return {
             x: p.cx + din * Math.cos(rad(p.in)) + dout * Math.cos(rad(p.out)),
             y: p.cy - din * Math.sin(rad(p.in)) - dout * Math.sin(rad(p.out)),
@@ -603,13 +694,17 @@
     // starts: frames from the clip's start; fade: look.fade.
     function animate(placed, starts, clipLength, whip, fade) {
         const times = timing(starts, clipLength, whip);
+        const shown = times.filter((t) => t.outAt + t.outLen > t.inAt);
+        const group = shown.length
+            ? { end: Math.max(...shown.map((t) => t.outAt + t.outLen)), landed: Math.max(...shown.map((t) => t.inAt + t.inLen)) }
+            : null;
         return placed.map((p, i) => ({
-            timing: times[i], in: inKeys(times[p.lead != null && p.lead < i ? p.lead : i], whip), out: outKeys(times[i]), opacity: opacityKeys(times[i], fade)
+            timing: times[i], in: inKeys(times[p.lead != null && p.lead < i ? p.lead : i], whip), out: outKeys(times[i]), opacity: opacityKeys(times[i], fade, group)
         }));
     }
 
     return {
-        DESIGN: { width: DW, height: DH, head: HEAD }, PATTERNS, PATTERN_IDS, DEFAULTS, IN_MODES, OUT_MODES,
-        settings, estimate, layout, textPlus, fromTextPlus, inProgress, timing, restFrame, tail, inKeys, outKeys, opacityKeys, keysAt, wordAt, animate, wrap
+        DESIGN: { width: DW, height: DH, head: HEAD }, PATTERNS, PATTERN_IDS, DEFAULTS, IN_MODES, OUT_MODES, OUT_MAX,
+        settings, outDistance, estimate, layout, wordScale, SCALE_MIN, SCALE_MAX, wordDir, accentIndex, textPlus, fromTextPlus, inProgress, timing, restFrame, tail, inKeys, outKeys, opacityKeys, keysAt, wordAt, animate, wrap
     };
 });

@@ -4,6 +4,8 @@
     if (root.cap) return;
     const ok = (data) => Promise.resolve({ ok: true, data });
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    // A light Whip delivery: motion blur held back for export (resolve.js writeComps).
+    const lightOf = (look) => !!(look && look.style === 'whip' && look.light && look.whip && look.whip.shutter > 0);
     // ?tour=en|es: the walkthrough (tour/) drives this panel. Its own saved state, demo speech in
     // that language, every bundled font "installed" and loaded as web fonts.
     const tour = (/[?&]tour=(en|es)\b/.exec(root.location ? root.location.search : '') || [])[1] || null;
@@ -32,7 +34,7 @@
     };
     const context = {
         product: 'DaVinci Resolve Studio (mock)',
-        version: '21.1.0.17',
+        version: '21.2.0.0006',
         project: { name: 'cap-o-matic test', id: 'mock-project' },
         timeline: {
             name: tour ? 'Interview' : 'Timeline 1', id: 'mock-timeline', fps: 30, dropFrame: false, start: 108000, end: 108932, width: 1080, height: 1920,
@@ -53,7 +55,7 @@
     }
     root.cap = {
         isMock: true,
-        context: () => wait(250).then(() => ({ ok: true, data: context })),
+        context: () => wait(250).then(() => ({ ok: true, data: Object.assign({}, context, { project: context.project && Object.assign({}, context.project, { renderCache: root.__mockRenderCache || 'none' }) }) })),
         transcribe: async () => {
             await wait(tour ? 1400 : 2500);
             return { ok: true, data: await fixtureWords() };
@@ -136,7 +138,8 @@
         saveTimelineData: (p, t, d) => ok(store.set('timeline', d)),
         // Pretends Resolve is playing: the playhead creeps forward from wherever it was set.
         playhead: () => {
-            root.__mockPlayhead = (root.__mockPlayhead || 108000) + 6;
+            // __mockPaused = true from the console parks it (Deliver's preview follows a parked one).
+            root.__mockPlayhead = (root.__mockPlayhead || 108000) + (root.__mockPaused ? 0 : 6);
             if (root.__mockPlayhead > context.timeline.end) root.__mockPlayhead = context.timeline.start;
             return ok(root.__mockPlayhead);
         },
@@ -148,10 +151,17 @@
             root.__mockSrt = text;
             return ok(`Documents\\${name}.srt`);
         },
-        captionTracks: () => ok([
-            { index: 1, name: 'Video 1', ours: 0, others: 1 },
-            { index: 2, name: 'Cap-o-matic', ours: root.__mockPlaced || 0, others: 0 }
-        ]),
+        // Our captions on V2, but for those __mockMoved puts elsewhere (placedTimes, below).
+        captionTracks: () => {
+            const moved = root.__mockMoved || {};
+            const ours = { 2: 0 };
+            for (let i = 0; i < (root.__mockPlaced || 0); i++) {
+                const t = moved[`mock-${i}`] ? moved[`mock-${i}`].track : 2;
+                ours[t] = (ours[t] || 0) + 1;
+            }
+            const top = Math.max(2, ...Object.keys(ours).map(Number));
+            return ok(Array.from({ length: top }, (x, i) => ({ index: i + 1, name: i ? 'Cap-o-matic' : 'Video 1', ours: ours[i + 1] || 0, others: i ? 0 : 1 })));
+        },
         deliver: async (opts) => {
             root.__mockCancel = false;
             const n = opts.clips.length;
@@ -160,11 +170,26 @@
                 await wait(60);
                 if (root.__mockProgress) root.__mockProgress({ done: i, total: n });
             }
+            // One set per timeline: the captions there before are replaced (resolve.js deliver).
+            const replaced = root.__mockPlaced || 0;
             root.__mockPlaced = n;
+            root.__mockMoved = {};
             root.__mockLastDeliver = opts;
+            // Light editing: these go out without motion blur (resolve.js LIGHT_COMP).
+            root.__mockLight = lightOf(opts.look) ? n : 0;
             const cache = opts.look && opts.look.style === 'whip' ? { renderCache: root.__mockRenderCache || 'none' } : {};
-            return { ok: true, data: Object.assign({ placed: n, track: 2, ids: opts.clips.map((c, i) => `mock-${i}`), newTrack: opts.track === 'new', replaced: 0 }, cache) };
+            return { ok: true, data: Object.assign({ placed: n, track: 2, ids: opts.clips.map((c, i) => `mock-${i}`), newTrack: opts.track === 'new', replaced }, cache) };
         },
+        // Light editing: the delivered Whip captions with their motion blur off. Set __mockPage to
+        // 'deliver' from the console to see the reminder Resolve's Deliver page brings.
+        whipBlur: (on) => wait(150).then(() => {
+            const n = on ? root.__mockLight || 0 : root.__mockLastDeliver && root.__mockLastDeliver.look.style === 'whip' ? root.__mockPlaced || 0 : 0;
+            root.__mockLight = on ? 0 : n;
+            return ok({ changed: n, failed: 0, cancelled: false });
+        }),
+        lightCount: () => ok(root.__mockLight || 0),
+        page: () => ok(root.__mockPage || 'edit'),
+        attention: () => ok(true),
         // The project's render cache (Whip captions cache with it on): starts off, as in the crash lab.
         renderCacheOn: () => wait(150).then(() => {
             root.__mockRenderCache = 'user';
@@ -175,8 +200,9 @@
             return { ok: true, data: { track: 2 } };
         }),
         // A Whip caption's words as Resolve reads them back (Text+ Centers), laid out as the comp
-        // placed them and nudged right, as if dragged in the viewer: the last test caption, or with
-        // none (or __mockAtDelivered set) the delivered caption under the playhead.
+        // placed them and nudged right, as if dragged in the viewer, the first word a quarter bigger
+        // (Word 1 Size) and the second coming in a quarter turn further round (Word 2 In): the last
+        // test caption, or with none (or __mockAtDelivered set) the delivered caption under the playhead.
         whipPositions: () => wait(200).then(() => {
             const test = root.__mockLastTest;
             const sent = root.__mockLastDeliver;
@@ -195,7 +221,7 @@
             }
             const Core = root.CapCore;
             const { width: W, height: H } = context.timeline;
-            const words = c.words.map((w) => ({ text: Core.textfx.apply(w.text, L.caseMode, L.strip), emph: w.emph || null, at: w.at || null })).filter((w) => w.text);
+            const words = c.words.map((w) => ({ text: Core.textfx.apply(w.text, L.caseMode, L.strip), emph: w.emph || null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent })).filter((w) => w.text);
             const placed = Core.whip.layout(words, { whip: L.whip, width: W, height: H, index: c.whip.index, measure: (w, i) => c.whip.metrics[i] });
             return { ok: true, data: {
                 origins: placed.map((p) => {
@@ -203,6 +229,8 @@
                     return [x + 0.03, y];
                 }),
                 texts: placed.map((p) => p.text),
+                sizes: placed.map((p, k) => Core.whip.textPlus(p, W, H).size * (k ? 1 : 1.25)),
+                angles: placed.map((p, k) => ({ in: k === 1 ? Core.whip.wrap(p.in + 90) : p.in, out: p.out })),
                 ...(at === null ? {} : { track: 2, index: at, count: sent.captions.length })
             } };
         }),
@@ -216,14 +244,59 @@
             root.__mockPlaced = 0;
             return ok({ removed: opts.ids.length, missing: 0, trackRemoved: !!opts.newTrack });
         }),
+        // Removes the timeline's captions, on every track (Modify existing → Remove).
+        removeCaptions: () => wait(300).then(() => {
+            const n = root.__mockPlaced || 0;
+            if (!n) return { ok: false, error: 'There are no Cap-o-matic captions on this timeline.', code: 'noCaptions' };
+            root.__mockPlaced = 0;
+            root.__mockLight = 0;
+            root.__mockMoved = {};
+            return ok({ removed: n, trackRemoved: false });
+        }),
+        // In place when the list still matches the placed captions (resolve.js modify), else replaced.
         modify: async (opts) => {
             const n = opts.captions.length;
+            const sent = root.__mockLastDeliver;
+            const same = sent && sent.clips.length === n && sent.clips.every((c, i) => c.start === opts.clips[i].start && c.end === opts.clips[i].end);
             for (let i = 1; i <= n; i++) {
                 await wait(30);
                 if (root.__mockProgress) root.__mockProgress({ done: i, total: n });
             }
             const cache = opts.look && opts.look.style === 'whip' ? { renderCache: root.__mockRenderCache || 'none' } : {};
-            return { ok: true, data: Object.assign({ updated: n, track: opts.track }, cache) };
+            root.__mockLight = lightOf(opts.look) ? n : 0;
+            if (same) return { ok: true, data: Object.assign({ updated: n }, cache) };
+            const before = root.__mockPlaced || 0;
+            root.__mockPlaced = n;
+            root.__mockLastDeliver = opts;
+            root.__mockMoved = {};
+            return { ok: true, data: Object.assign({ updated: n, replaced: true, before, ids: opts.clips.map((c, i) => `mock-m${i}`), track: 2 }, cache) };
+        },
+        rememberTests: (ids) => ok((ids || []).length),
+        // Where the delivered clips sit (resolve.js placedTimes): as placed, unless the console says
+        // one was moved and stretched by hand, e.g. __mockMoved = { 'mock-3': { track: 3, start: 400, end: 460 } }.
+        placedTimes: (ids) => {
+            const sent = root.__mockLastDeliver;
+            const moved = root.__mockMoved || {};
+            return ok((ids || []).map((id, i) => moved[id] || (sent && sent.clips[i] ? { track: 2, start: sent.clips[i].start, end: sent.clips[i].end } : null)));
+        },
+        // Edit → Update: only the changed captions (resolve.js update); retimed ones get new ids.
+        update: async (opts) => {
+            const n = opts.changes.length;
+            for (let i = 1; i <= n; i++) {
+                await wait(60);
+                if (root.__mockProgress) root.__mockProgress({ done: i, total: n });
+            }
+            const sent = opts.sent || [];
+            const swapped = opts.changes.filter((c) => sent[c.index] && (sent[c.index].start !== c.clip.start || sent[c.index].end !== c.clip.end))
+                .map((c) => [`mock-${c.index}`, `mock-u${c.index}-${Date.now()}`]);
+            const moved = root.__mockMoved || {};
+            const placed = opts.changes.map((c) => {
+                const m = moved[(opts.ids || [])[c.index]];
+                const retimed = swapped.some((x) => x[0] === `mock-${c.index}`);
+                return [c.index, m && !retimed ? m : { track: m ? m.track : 2, start: c.clip.start, end: c.clip.end }];
+            });
+            const cache = opts.look && opts.look.style === 'whip' ? { renderCache: root.__mockRenderCache || 'none' } : {};
+            return ok(Object.assign({ updated: n, swapped, placed, cancelled: false }, cache));
         },
         // __mockRender({ state: 'start', guide: true }) from the console shows the render warning.
         guide: (want) => {
@@ -252,14 +325,14 @@
                 return ok(null);
             }
         },
-        // The tour stages two real releases (0.2.18 installed, 0.2.19 offered, with its notes made short).
-        appInfo: () => ok({ version: tour ? '0.2.18' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic' }),
+        // The tour stages two real releases (0.2.25 installed, 0.2.26 offered, with its notes made short).
+        appInfo: () => ok({ version: tour ? '0.2.25' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic' }),
         // Updates as an installed copy sees them; 0.2.0 is "available".
-        updateState: () => ok({ version: tour ? '0.2.18' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
-        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.18' : '0.1.0', latest: tour ? '0.2.19' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-11-28' : '2026-10-14',
+        updateState: () => ok({ version: tour ? '0.2.25' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
+        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.25' : '0.1.0', latest: tour ? '0.2.26' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-12-04' : '2026-10-14',
             notes: tour
-                ? { en: 'Each timeline keeps its own look. New presets from real-estate reels: Hierarchy, Big Number, Magazine and Hook, a Hook option for any style, Highlight numbers and a closing call.',
-                    es: 'Cada línea de tiempo guarda su propio look. Presets nuevos de los reels inmobiliarios: Jerarquía, Dato, Revista y Gancho, una opción Gancho para cualquier estilo, Resaltar números y un llamado final.' }
+                ? { en: 'Update rewrites only the captions you changed. Captions are one set on any track: move, stretch or overlap them, and your transitions stay. Whip exits travel further and fade the way they came in.',
+                    es: 'Actualizar reescribe solo los subtítulos que cambiaste. Los subtítulos son un solo conjunto en cualquier pista: movelos, estiralos o superponelos, y tus transiciones se quedan. Las salidas de Whip llegan más lejos y se desvanecen como entraron.' }
                 : { en: '12 built-in presets with their fonts, updates from the panel.', es: '12 presets incluidos con sus fuentes, actualizaciones desde el panel.' } })),
         installUpdate: () => wait(1200).then(() => {
             root.__mockPending = '0.2.0';

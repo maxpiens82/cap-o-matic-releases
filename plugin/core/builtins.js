@@ -25,7 +25,7 @@
     // out [frames, stagger], the pattern's own angles, a half-open shutter (180°).
     const ALL_MARKS = { '.': true, ',': true, '!': true, '?': true, '"': true, '—': true, ':': true, ';': true };
     const whip = (pattern, distance, [inFrames, overshoot], [outFrames, stagger], extra) => Object.assign({
-        pattern, inMode: 'pattern', inAngle: 0, outMode: 'pattern', outAngle: 0, distance, inFrames, outFrames, overshoot, stagger,
+        pattern, inMode: 'pattern', inAngle: 0, outMode: 'pattern', outAngle: 0, distance, outDistance: null, inFrames, outFrames, overshoot, stagger,
         shutter: 180, scale: 100, x: 50, y: 50, spacing: 0, glow: '', bar: '', accent: ''
     }, extra);
 

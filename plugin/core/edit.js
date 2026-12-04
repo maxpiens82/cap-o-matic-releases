@@ -116,14 +116,18 @@
         // The closing call to action stays as it is, last.
         const ctas = caps.filter((c) => c.cta);
         if (ctas.length) return regroup(caps.filter((c) => !c.cta), rules, fps).concat(ctas);
+        // Every word in spoken order, a word Resolve stretched cut back (phrases.trimStretched; kept
+        // and pruned together, so a pruned word between two kept ones isn't taken for a gap).
+        const all = [];
+        for (const c of caps) {
+            for (const w of c.words) all.push({ w, kept: true });
+            for (const w of c.pruned || []) all.push({ w, kept: false });
+        }
+        all.sort((a, b) => byStart(a.w, b.w));
+        const trimmed = phrases.trimStretched(all.map((x) => x.w), fps);
         const kept = [];
         const pruned = [];
-        for (const c of caps) {
-            kept.push(...c.words);
-            if (c.pruned) pruned.push(...c.pruned);
-        }
-        kept.sort(byStart);
-        pruned.sort(byStart);
+        all.forEach((x, i) => (x.kept ? kept : pruned).push(trimmed[i]));
         if (!kept.length) return caps;
         // Each kept word's end stretched over the pruned words spoken before the next kept one.
         let p = 0;
@@ -292,6 +296,20 @@
         return replaceAt(caps, ci, Object.assign({}, c, { words }));
     }
 
+    // A Whip style can colour a word by itself (Hierarchy's accent, whip.accentIndex). noAccent on
+    // the word takes that colour off; it stays when the word is painted and unpainted later.
+    function setNoAccent(caps, ci, wi, on) {
+        const c = caps[ci];
+        if (!c || !c.words[wi] || !!c.words[wi].noAccent === !!on) return caps;
+        const words = c.words.map((x, k) => {
+            if (k !== wi) return x;
+            const w = Object.assign({}, x);
+            if (on) w.noAccent = true; else delete w.noAccent;
+            return w;
+        });
+        return replaceAt(caps, ci, Object.assign({}, c, { words }));
+    }
+
     // ------------------------------------------------------------ figures ("Dato")
     // Numbers are the hero of a real-estate reel ("Over 2 Acres", research 2026-11-28): a word with a
     // digit is a figure, and so are the currency just before it ("USD 250.000", "$ 90") and up to two
@@ -403,6 +421,32 @@
         return rest.concat([{ words, lineBreak, nudgeStart: 0, nudgeEnd: 0, cta: true }]);
     }
 
+    // Words the transcription missed (owner, 2026-12-04: Resolve skipped speech and stretched the
+    // next word over it), typed into the gap after caption ci. They start two frames after it and
+    // share by length as much of the gap as they can take to say (phrases.maxWordFrames each), two
+    // frames clear of the next caption; the phrase rules group them into one caption or more.
+    // A gap too short for them, or no caption after ci: unchanged.
+    function insertAfter(caps, ci, text, opts) {
+        const o = opts || {};
+        const fps = o.fps || 30;
+        const a = caps[ci];
+        const b = caps[ci + 1];
+        const parts = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+        if (!a || !b || !parts.length) return caps;
+        const from = phrases.end(a) + 2;
+        const room = phrases.start(b) - 2 - from;
+        if (room < parts.length) return caps;
+        const span = Math.min(room, parts.reduce((n, t) => n + phrases.maxWordFrames(t, fps), 0));
+        const total = parts.reduce((n, t) => n + t.length + 1, 0);
+        let acc = 0;
+        const words = parts.map((t) => {
+            const s = from + Math.round((acc / total) * span);
+            acc += t.length + 1;
+            return { text: t, start: s, end: Math.max(s + 1, from + Math.round((acc / total) * span)), emph: null };
+        });
+        return caps.slice(0, ci + 1).concat(phrases.build(words, o.rules, fps), caps.slice(ci + 1));
+    }
+
     // Moves the line break to sit before word k; the same k again (or null) removes it.
     function setLineBreak(caps, ci, k) {
         const c = caps[ci];
@@ -473,7 +517,7 @@
     }
 
     return {
-        split, merge, setText, paint, setLineBreak, nudge, resetNudge, captionAt, sameEmph, replaceWord, clearSpell, applySpell,
-        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript, figureFlags, paintFigures, hookCaption, setCta
+        split, merge, setText, paint, setNoAccent, setLineBreak, nudge, resetNudge, captionAt, sameEmph, replaceWord, clearSpell, applySpell,
+        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript, figureFlags, paintFigures, hookCaption, setCta, insertAfter
     };
 });

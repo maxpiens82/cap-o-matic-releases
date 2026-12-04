@@ -42,7 +42,12 @@
         reset: 'M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v4h4',
         pin: 'M12 16v6M8 3h8l-1.5 6 3.5 4H6l3.5-4z',
         pipette: 'M13.5 6.5l4 4M15.5 4.5l1.6-1.6a2.1 2.1 0 0 1 3 3l-1.6 1.6M16.5 9.5 7 19l-3 1 1-3 9.5-9.5',
-        redo: 'm15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13'
+        redo: 'm15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13',
+        // Resolve's playhead: the marker and its line.
+        playhead: 'M7 3h10v4l-5 4-5-4zM12 11v10',
+        // Light editing: a feather. The render cache: a stack of disks.
+        feather: 'M20 4C13 4 7.5 8.5 7 16l-3 4M7 16c6 0 11.5-4.5 13-12M9.5 12.5h5',
+        cache: 'M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3'
     };
 
     function icon(name, size) {
