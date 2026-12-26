@@ -53,6 +53,8 @@
             const key = res && res.code ? `err.${res.code}` : null;
             // Resolve has another timeline open: the panel goes to it (init's timer).
             if (res && (res.code === 'otherTimeline' || res.code === 'timelineChanged')) S.stale = true;
+            // The license ended with the panel open: from here on it shows the free version.
+            if (res && res.code === 'licensePro') setTimeout(() => checkLicense(false), 0);
             throw Object.assign(new Error(key && window.i18n.has(key) ? t(key, res.vars || undefined) : res ? res.error : t('err.noAnswer')), { vars: (res && res.vars) || null });
         }
         return res.data;
@@ -837,7 +839,6 @@
         const font = L.font || 'Montserrat';
         const has = !st || installed(font);
         const on = S.settings.preset === presetKey(p);
-        const free = plan() === 'free';
         const card = (stage, attrs) => h('button', Object.assign({
             type: 'button', class: 'tile' + (on ? ' on' : ''), 'aria-pressed': String(on), 'data-preset': presetKey(p),
             title: has ? `${presetName(p)} · ${font}` : t('de.fontNotInstalled', { font }),
@@ -845,7 +846,7 @@
         }, attrs),
         h('span', { class: 'stage', style: stageOf(p) }, stage),
         h('span', { class: 'tile-meta' }, h('span', { class: 'n' }, presetName(p)),
-            free && Core.plan.isPro(p) ? h('span', { class: 'pro-tag' }, 'PRO') : null,
+            Core.plan.isPro(p) ? proMark() : null,
             h('span', { class: 't' + (has ? '' : ' missing') }, !has ? t('de.fontNotInstalled', { font }) : st ? animName(st.id) : t('style.binShort'))));
         if (!st) return card(h('span', { class: 'stage-name' }, (p.style && p.style.name) || presetName(p)));
 
@@ -1064,7 +1065,7 @@
         reader.onload = () => {
             const cues = Core.srt.parse(String(reader.result), tl.fps, tl.start);
             if (!cues.length) {
-                flash(`${file.name}: no subtitles found`, true);
+                flash(t('tr.srtEmpty', { file: file.name }), true);
                 return;
             }
             setTranscript({ source: 'srt', language: null, file: file.name, words: Core.transcript.fromCues(cues) });
@@ -1624,7 +1625,7 @@
                     if (next === S.data.captions) flash(t('ed.figuresNone'));
                     else commit(next);
                 } }, t('ed.figures')),
-                checkbox('brushFigures', t('ed.figuresAuto'), !!b.figures, (v) => set({ figures: v }))));
+                checkbox('brushFigures', t('ed.figuresAuto'), !!b.figures, (v) => set({ figures: v }), proTag())));
     }
 
     // Numbers: a click on one makes it count and opens its settings; the other words stay quiet.
@@ -1677,7 +1678,7 @@
         const plain = (s) => s.replace(/\d/g, '').slice(0, 20);
         return h('div', { class: 'brush' },
             h('div', { class: 'num-head' },
-                checkbox('numOn', t('num.this', { text: w.text }), on, (v) => set({ count: v ? { from } : look().count.on ? false : null })),
+                checkbox('numOn', t('num.this', { text: w.text }), on, (v) => set({ count: v ? { from } : look().count.on ? false : null }), proTag()),
                 h('button', { type: 'button', class: 'linklike', onclick: () => {
                     S.countSel = null;
                     renderScreen();
@@ -3624,7 +3625,7 @@
         const set = (patch) => setLook({ hook: Object.assign({}, k, patch) });
         return [
             resetSection(t('de.hook'), ['hook']),
-            checkbox('hookOn', t('de.hookOn'), k.on, (v) => set({ on: v }), tip(t('de.hookHint'))),
+            checkbox('hookOn', t('de.hookOn'), k.on, (v) => set({ on: v }), [tip(t('de.hookHint')), proTag()]),
             k.on ? [
                 slider('hookSize', t('de.hookSize'), 100, 200, 5, Math.round(k.size * 100), (v) => livePreview({ hook: Object.assign(k, { size: v / 100 }) }), saveSettings, '%'),
                 h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.hookColor')),
@@ -3695,7 +3696,7 @@
         const set = (patch) => setLook({ count: Object.assign({}, k, patch) });
         const from = (zeros) => Core.count.run(Core.count.resolve('185000', { lang: S.settings.language, zeros }), 0);
         return [
-            checkbox('countOn', t('num.all'), k.on, (v) => set({ on: v }), tip(t('num.allHint'))),
+            checkbox('countOn', t('num.all'), k.on, (v) => set({ on: v }), [tip(t('num.allHint')), proTag()]),
             hasCounters() ? [
                 slider('countSecs', t('num.secs'), 0.2, 3, 0.1, k.secs, (v) => livePreview({ count: Object.assign(k, { secs: v }) }), saveSettings),
                 checkbox('countIn', t('num.easeIn'), k.easeIn, (v) => set({ easeIn: v })),
@@ -4085,7 +4086,7 @@
         startProgress(clips.length);
         try {
             const res = await call('deliver', {
-                captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: S.settings.style, track: deliverTrack(), clipColor: L.clipColor || null, ids: deliveredIds(), timelineId: timelineId()
+                captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: S.settings.style, track: deliverTrack(), clipColor: L.clipColor || null, ids: deliveredIds(), timelineId: timelineId(), pro: proUses()
             });
             if (res.cancelled) {
                 followSwaps(res.swapped);
@@ -4340,7 +4341,7 @@
         try {
             const res = await call('modify', {
                 captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: styleRef(),
-                sent: d ? d.clips || null : null, ids, clipColor: look().clipColor || null, timelineId: timelineId()
+                sent: d ? d.clips || null : null, ids, clipColor: look().clipColor || null, timelineId: timelineId(), pro: proUses()
             });
             noteRenderCache(res);
             renumber(res);
@@ -4483,13 +4484,13 @@
                 type: 'button', class: 'btn block primary', disabled: !!S.busy || !S.connected,
                 title: ch.all ? t('ed.updateAllTitle') : t('ed.updateTitle', { n }),
                 onclick: updateNow
-            }, ch.all ? t('de.updateAll') : t('de.updateSome', { n }));
+            }, ch.all ? t('de.updateAll') : [t('de.updateSome', { n }), proMark()]);
         }
         return h('button', {
             type: 'button', class: 'btn small primary', disabled: !!S.busy || !S.connected,
             title: ch.all ? t('ed.updateAllTitle') : t('ed.updateTitle', { n }),
             onclick: updateNow
-        }, ch.all ? t('ed.updateAll') : t('ed.update', { n }));
+        }, ch.all ? t('ed.updateAll') : [t('ed.update', { n }), proMark()]);
     }
 
     // Spelling changes don't redraw the screen (the field keeps its focus): the button alone follows.
@@ -4516,7 +4517,7 @@
         startProgress(changes.length);
         let fallback = false;
         try {
-            const res = await call('update', { changes, sent: d.clips || null, ids: d.ids || null, look: compLook(), styleRef: styleRef(), clipColor: look().clipColor || null, timelineId: timelineId() });
+            const res = await call('update', { changes, sent: d.clips || null, ids: d.ids || null, look: compLook(), styleRef: styleRef(), clipColor: look().clipColor || null, timelineId: timelineId(), pro: proUses({ update: true }) });
             if (res.fallback) fallback = true;
             else {
                 noteRenderCache(res);
@@ -4889,14 +4890,29 @@
 
     // ------------------------------------------------------------ free and Pro (core/plan.js)
 
-    // 'pro' until licenses exist (docs/LICENSING.md): the bridge then says which one this copy is.
+    // 'pro' until licenses exist (docs/LICENSING.md): the bridge then sends this machine's.
     function plan() {
-        return S.appInfo && S.appInfo.plan === 'free' ? 'free' : 'pro';
+        const L = S.appInfo && S.appInfo.license;
+        return L && L.plan === 'free' ? 'free' : 'pro';
     }
 
-    // The Pro features the captions as set up now would use, in the free version; else none.
+    // In the free version: a mark on what's Pro, and one that also takes you to it.
+    function proMark() {
+        return plan() === 'free' ? h('span', { class: 'pro-tag' }, 'PRO') : null;
+    }
+
+    function proTag() {
+        return plan() === 'free' ? h('button', { type: 'button', class: 'pro-tag', title: t('pro.unlock'), 'aria-label': t('pro.unlock'), onclick: () => go('settings') }, 'PRO') : null;
+    }
+
+    // The Pro features the captions as set up now use, in either version.
+    function proUses(opts) {
+        return Core.plan.needs(S.settings, Object.assign({ style: styleRef(), counters: styleRef().source === 'pack' && ownCounters() }, opts));
+    }
+
+    // The same in the free version, where they ask for Pro; else none.
     function proNeeds(opts) {
-        return plan() === 'free' ? Core.plan.needs(S.settings, Object.assign({ style: styleRef(), counters: styleRef().source === 'pack' && ownCounters() }, opts)) : [];
+        return plan() === 'free' ? proUses(opts) : [];
     }
 
     // "Business and Hook are Pro": what of this setup needs it.
@@ -4908,15 +4924,81 @@
     // On Deliver, before anything is placed: what's Pro here, and that trying it is free.
     function proNote() {
         const needs = proNeeds();
-        return needs.length ? note([h('span', { class: 'pro-tag' }, 'PRO'), ' ', t('pro.note', { what: proNames(needs) })]) : null;
+        return needs.length ? note([proMark(), ' ', t('pro.note', { what: proNames(needs) }), ' ', h('button', { type: 'button', class: 'linklike', onclick: () => go('settings') }, t('pro.see'))]) : null;
     }
 
-    // Settings: which version this is, once the bridge says.
+    // What the bridge says of the license now. S.lic: { busy, key, error, seats }, the key being pasted.
+    function setLicense(license) {
+        S.appInfo.license = license;
+        S.lic = null;
+        render();
+        if (license.lost) flash(t('pro.off', { why: t('err.' + license.lost) }), true);
+    }
+
+    async function activateLicense(key) {
+        S.lic = { busy: true, key };
+        renderScreen();
+        try {
+            setLicense(await call('licenseActivate', key));
+            flash(t('pro.done'));
+        } catch (e) {
+            S.lic = { key, error: e.message, seats: !!(e.vars && e.vars.n) };
+            if (S.screen === 'settings') renderScreen();
+        }
+    }
+
+    // While it isn't permanent the license is looked at again, by itself or `asked`.
+    async function checkLicense(asked) {
+        const had = S.appInfo.license;
+        if (asked) {
+            S.lic = { busy: true };
+            renderScreen();
+        }
+        try {
+            const now = await call('licenseCheck', asked);
+            // By itself, the screen is redrawn only for a change: a key may be half pasted.
+            if (asked || now.lost || now.state !== had.state) setLicense(now);
+            else S.appInfo.license = now;
+        } catch (e) {
+            if (!asked) return;
+            S.lic = { error: e.message };
+            if (S.screen === 'settings') renderScreen();
+        }
+    }
+
+    // Settings: which version this is, and the key that makes it Pro.
     function viewPlan() {
-        if (!S.appInfo.plan) return null;
-        const free = plan() === 'free';
-        return h('div', { id: 'planBox' }, section(free ? t('pro.freeTitle') : t('pro.proTitle')),
-            h('p', { class: 'hint' }, free ? t('pro.freeText', { n: Core.builtins.BUILTINS.length }) : t('pro.proText')));
+        const L = S.appInfo.license;
+        if (!L) return null;
+        const s = S.lic || {};
+        const box = (title, ...rest) => h('div', { id: 'planBox' }, section(title), rest);
+        const busy = () => h('div', { class: 'pad' }, h('div', { class: 'busy' }, h('span', { class: 'spinner' }), h('span', null, t('pro.checking'))));
+        const open = (what) => call('openPro', what).catch((e) => flash(e.message, true));
+        const error = s.error ? note(s.error, 'err') : null;
+        const about = L.state === 'free' ? null
+            : h('p', { class: 'hint', id: 'licInfo' }, t('pro.license', { edition: t('pro.' + L.edition), n: L.seats, key: L.key }), L.until === null ? null : tip(t('pro.privacy')));
+        if (L.state === 'pro-connect') {
+            return box(t('pro.proTitle'), note(t('pro.connectText')), about, error,
+                s.busy ? busy() : h('div', { class: 'pad', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn primary', onclick: () => checkLicense(true) }, t('pro.check'))));
+        }
+        if (L.plan === 'pro') return box(t('pro.proTitle'), h('p', { class: 'hint' }, t('pro.proText')), about);
+        const btn = h('button', { type: 'button', class: 'btn primary', id: 'licGo', disabled: !(s.key || '').trim(), onclick: () => activateLicense(input.value) }, t('pro.activate'));
+        const input = h('input', {
+            class: 'field', id: 'licKey', value: s.key || '', placeholder: t('pro.keyPaste'), 'aria-label': t('pro.key'), autocomplete: 'off', spellcheck: 'false',
+            oninput: () => {
+                S.lic = { key: input.value };
+                btn.disabled = !input.value.trim();
+            },
+            onkeydown: (e) => {
+                if (e.key === 'Enter' && !btn.disabled) activateLicense(input.value);
+            }
+        });
+        return box(t('pro.freeTitle'), h('p', { class: 'hint' }, t('pro.freeText', { n: Core.builtins.BUILTINS.length })),
+            s.busy ? busy() : h('div', { class: 'pad lic-row' }, input, btn, tip(t('pro.privacy'))),
+            error,
+            h('div', { class: 'pad', style: 'margin-top:8px;display:flex;gap:8px' },
+                h('button', { type: 'button', class: 'btn', onclick: () => open('page') }, t('pro.buy')),
+                s.seats ? h('button', { type: 'button', class: 'btn', onclick: () => open('mail') }, t('pro.write', { mail: S.appInfo.mail })) : null));
     }
 
     // Updates: check GitHub for a newer release, install it next to this version (it runs the
@@ -5079,7 +5161,9 @@
         } catch (e) {
             // Optional.
         }
-        // Off unless asked: the panel otherwise never goes online.
+        // A license still in its refund window is checked again (core/license.js says when).
+        const lic = S.appInfo.license;
+        if (lic && lic.state !== 'free' && lic.until !== null) setTimeout(() => checkLicense(false), 4000);
         // On unless turned off in Settings → Updates (owner, 2026-11-28: it was opt-in until 0.2.16).
         if (S.settings.updateCheck !== false && api.checkUpdate) setTimeout(() => checkForUpdate(true), 3000);
         // If Windows still draws its own title bar (overlay unsupported), don't repeat logo and name.

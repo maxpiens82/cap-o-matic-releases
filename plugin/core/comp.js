@@ -707,18 +707,42 @@
     //   aspect             its Image Aspect: Position = Origin + Distance × (cos A, sin A × aspect)
     //                      in Fusion's 0–1 units, Distance in frame widths, so width / height keeps
     //                      a whip the same length in every direction
+    //   smear              the blur for light editing, one pass along the whip after the Text+ (Length in
+    //                      frame widths); its Blend turns it on
     //   blur               Text+ motion blur (Settings tab); rotate: Text+ 2D rotation (Layout, Angle Z)
     const FUSION = {
         vector: 'Vector', vectorOut: 'Position', chain: true, aspect: (w, h) => w / h,
         blur: { on: 'MotionBlur', quality: 'Quality', shutter: 'ShutterAngle', bias: 'CenterBias', spread: 'SampleSpread' },
+        smear: { tool: 'DirectionalBlur', length: 'Length', angle: 'Angle', mix: 'Blend' },
         rotate: 'AngleZ'
     };
     // Samples on each side of the frame (Fusion's Quality); the shared whips use 6 to 16.
     const BLUR_QUALITY = 6;
+    // Under this much of the frame's width a word gets no smear (1.5 px of 1920).
+    const SMEAR_MIN = 1.5 / 1920;
     // Text+ moves each letter about 1.43 em per unit of CharacterSpacing (render check 2026-10-15).
     const SPACING_EM = 1.43;
 
     const mergeTool = (name, bg, fg, extra) => toolBlock(name, 'Merge', Object.assign({ Background: { op: bg, src: 'Output' }, Foreground: { op: fg, src: 'Output' } }, extra));
+
+    // How far a word moved along `paths` (Vector Distances' keys, in frame widths) goes while the
+    // shutter is open, frame by frame: its smear's length. 0 where it hardly moves.
+    function smearKeys(paths, duration, shutter) {
+        const tracks = paths.map((keys) => [...new Map(keys.map(([f, v]) => [Math.max(0, Math.round(f)), v]))].sort((a, b) => a[0] - b[0]));
+        const at = (keys, f) => {
+            const i = keys.findIndex(([k]) => k >= f);
+            if (i < 0) return keys[keys.length - 1][1];
+            if (!i) return keys[0][1];
+            const [[f0, v0], [f1, v1]] = [keys[i - 1], keys[i]];
+            return v0 + (v1 - v0) * (f - f0) / (f1 - f0);
+        };
+        const half = shutter / 720;
+        const all = Array.from({ length: duration }, (_, f) => {
+            const moved = tracks.reduce((sum, keys) => sum + (keys.length ? Math.abs(at(keys, f + half) - at(keys, f - half)) : 0), 0);
+            return [f, moved < SMEAR_MIN ? 0 : moved];
+        });
+        return all.filter(([f, v]) => !f || f === duration - 1 || v !== all[f - 1][1] || v !== all[f + 1][1]);
+    }
 
     // A Whip caption: every word its own Text+ (W1, W2, …) whose Center comes from Vector Results:
     // W<n>In (Origin = where the word rests, Angle = the side it comes from, Distance keyed from the
@@ -782,8 +806,10 @@
             if (s.spacing) inputs.CharacterSpacing = 1 + s.spacing / 100 / SPACING_EM;
             if (p.tilt) inputs[FUSION.rotate] = p.tilt;
             // Motion blur on every word, set from W1's (published as Motion Blur and Shutter Angle).
-            // A light caption (look.light, Deliver's "Light editing") goes out with it off; the
-            // bridge names its comp LIGHT_COMP and turns it on for export (`whipBlur`).
+            // It draws the word again for every sample, which is what a Whip caption costs to play. A
+            // light caption (look.light, Deliver's "Light editing") goes out with it off and a smear in its
+            // place, one pass over the word; the bridge names its comp LIGHT_COMP and turns one off
+            // and the other on for export (`whipBlur`).
             const on = s.shutter > 0 && !look.light ? 1 : 0;
             const shutter = s.shutter || 180;
             Object.assign(inputs, {
@@ -800,11 +826,12 @@
             const d = p.dist / W;
             const dOut = (p.outDist != null ? p.outDist : p.dist) / W;
             const k = keys[i];
+            const paths = [k.in.map(([f, v]) => [f, v * d]), k.out.map(([f, v]) => [f, v * dOut])];
             if (FUSION.chain) {
                 body += toolBlock(`${n}In`, FUSION.vector, { Origin: tp.center, Distance: { spline: `${n}InDist` }, Angle: p.in, ImageAspect: aspect }) +
-                    spline(`${n}InDist`, k.in.map(([f, v]) => [f, v * d]), false) +
+                    spline(`${n}InDist`, paths[0], false) +
                     toolBlock(`${n}Out`, FUSION.vector, { Origin: { op: `${n}In`, src: FUSION.vectorOut }, Distance: { spline: `${n}OutDist` }, Angle: p.out, ImageAspect: aspect }) +
-                    spline(`${n}OutDist`, k.out.map(([f, v]) => [f, v * dOut]), false);
+                    spline(`${n}OutDist`, paths[1], false);
             } else {
                 // One Vector Result: the angle steps from in to out while the word rests (Distance 0).
                 // In a squeezed clip the in-whip finishes first and the out-whip follows it.
@@ -814,7 +841,22 @@
                     spline(`${n}Dist`, k.in.filter(([f]) => f < step).map(([f, v]) => [f, v * d]).concat(k.out.map(([f, v]) => [f + shift, v * dOut])), false) +
                     spline(`${n}Angle`, [[0, p.in], [step, p.out]], true);
             }
-            body += spline(`${n}Fade`, k.opacity, false) + mergeTool(`Merge${i + 1}`, last, n, { Blend: { spline: `${n}Fade` } });
+            let word = n;
+            if (s.shutter > 0) {
+                // The smear lies along the In angle until the word sets out to leave, then along the Out
+                // one, as the Inspector has them.
+                const m = FUSION.smear;
+                const rest = k.out.filter(([, v]) => !v).pop();
+                const turn = rest ? Math.max(0, Math.round(rest[0])) : 0;
+                const mix = look.light ? 1 : 0;
+                word = `${n}Smear`;
+                body += toolBlock(word, m.tool, {
+                    Input: { op: n, src: 'Output' }, [m.length]: { spline: `${n}SmearLength` },
+                    [m.angle]: { value: p.in, expr: FUSION.chain ? `iif(time < ${turn}, ${n}In.Angle, ${n}Out.Angle)` : `${n}Path.Angle` },
+                    [m.mix]: i ? { value: mix, expr: `W1Smear.${m.mix}` } : mix
+                }) + spline(`${n}SmearLength`, smearKeys(paths, duration, s.shutter), false);
+            }
+            body += spline(`${n}Fade`, k.opacity, false) + mergeTool(`Merge${i + 1}`, last, word, { Blend: { spline: `${n}Fade` } });
             last = `Merge${i + 1}`;
         });
 

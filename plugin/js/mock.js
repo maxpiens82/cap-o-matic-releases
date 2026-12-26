@@ -10,7 +10,8 @@
     // that language, every bundled font "installed" and loaded as web fonts.
     const tour = (/[?&]tour=(en|es)\b/.exec(root.location ? root.location.search : '') || [])[1] || null;
     const prefix = tour ? 'cap-tour:' : 'cap-mock:';
-    // ?plan=free|pro: the panel as each version shows it (none: as before licenses). ?missing=Anton:
+    // ?plan=free|pro: the panel as each version shows it (none: as before licenses), with a made-up
+    // Gumroad to activate it (below). ?missing=Anton:
     // without that font, to see the warning.
     const query = root.location ? new URLSearchParams(root.location.search) : new Map();
     const missing = query.get('missing') || '';
@@ -60,6 +61,27 @@
         const data = await res.json();
         return { source: 'resolve', language: data.language, words: root.CapCore.transcript.fromResolve(data, 30) };
     }
+    // The made-up Gumroad. The key's end says what it is: ...1 is good, ...2 is on all its computers,
+    // ...3 was refunded, ...4 is a Studio one, anything else isn't a key; for example
+    // AAAAAAAA-AAAAAAAA-AAAAAAAA-00000001. From the console: __mockOffline = true, no connection;
+    // __mockDays = 40, that many days later; localStorage.removeItem('cap-mock:license') starts over.
+    const now = () => Date.now() + (root.__mockDays || 0) * 86400000;
+    const gumroad = async (key, count) => {
+        await wait(700);
+        if (root.__mockOffline) throw new Error('offline');
+        const kind = (/0000000([1-4])$/.exec(key) || [])[1];
+        if (!kind) return { status: 404, body: { success: false } };
+        const sales = store.get('gumroad', {});
+        const sale = sales[key] || { uses: kind === '2' ? 2 : 0, at: Date.now() };
+        if (count) sale.uses++;
+        store.set('gumroad', Object.assign(sales, { [key]: sale }));
+        return { status: 200, body: { success: true, uses: sale.uses, purchase: { sale_timestamp: new Date(sale.at).toISOString(), refunded: kind === '3' || !!root.__mockRefund, variants: kind === '4' ? '(Studio)' : '' } } };
+    };
+    const license = query.get('plan') ? root.CapCore.license.create({
+        ask: gumroad, now, ids: async () => ['browser'], save: (d) => store.set('license', d),
+        load: () => store.get('license', query.get('plan') === 'pro' ? { key: 'AAAAAAAA-AAAAAAAA-AAAAAAAA-00000001', edition: 'personal', seats: 2, install: 'browser', sold: 0, until: null } : null)
+    }) : null;
+    const licensed = (promise) => promise.then((data) => ({ ok: true, data }), (e) => ({ ok: false, error: e.message, code: e.code, vars: e.vars }));
     root.cap = {
         isMock: true,
         context: () => wait(250).then(() => ({ ok: true, data: Object.assign({}, context, { project: context.project && Object.assign({}, context.project, { renderCache: root.__mockRenderCache || 'none' }) }) })),
@@ -162,12 +184,12 @@
             root.__mockPlaced = n;
             root.__mockMoved = {};
             root.__mockLastDeliver = opts;
-            // Light editing: these go out without motion blur (resolve.js LIGHT_COMP).
+            // Light editing: these go out with the simple blur (resolve.js LIGHT_COMP).
             root.__mockLight = lightOf(opts.look) ? n : 0;
             const cache = opts.look && opts.look.style === 'whip' ? { renderCache: root.__mockRenderCache || 'none' } : {};
             return { ok: true, data: Object.assign({ placed: n, track: 2, ids: opts.clips.map((c, i) => `mock-${i}`), newTrack: opts.track === 'new', replaced }, cache) };
         },
-        // Light editing: the delivered Whip captions with their motion blur off. Set __mockPage to
+        // Light editing: the delivered Whip captions with the simple blur. Set __mockPage to
         // 'deliver' from the console, and back to 'edit', to see it go off for an export and return.
         whipBlur: (on) => wait(150).then(() => {
             const n = on ? root.__mockLight || 0 : root.__mockLastDeliver && root.__mockLastDeliver.look.style === 'whip' ? root.__mockPlaced || 0 : 0;
@@ -331,14 +353,18 @@
                 return ok(null);
             }
         },
-        // The tour stages two real releases (0.2.29 installed, 0.2.30 offered, with its notes made short).
-        appInfo: () => ok({ version: tour ? '0.2.29' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic', plan: query.get('plan') || undefined }),
+        // The tour stages two real releases (0.2.30 installed, 0.2.31 offered, with its notes made short).
+        appInfo: async () => ok(Object.assign({ version: tour ? '0.2.30' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic' },
+            license ? { license: await license.state(), mail: 'help@example.com' } : null)),
+        licenseActivate: (key) => licensed(license.activate(key)),
+        licenseCheck: (asked) => licensed(license.check(asked)),
+        openPro: () => ok(true),
         // Updates as an installed copy sees them; 0.2.0 is "available".
-        updateState: () => ok({ version: tour ? '0.2.29' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
-        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.29' : '0.1.0', latest: tour ? '0.2.30' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-12-26' : '2026-10-14',
+        updateState: () => ok({ version: tour ? '0.2.30' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
+        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.30' : '0.1.0', latest: tour ? '0.2.31' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-12-26' : '2026-10-14',
             notes: tour
-                ? { en: 'A reminder when Quick Export opens with the safe-zone mask on, or with light Whip captions. One button fixes both.',
-                    es: 'Un aviso cuando se abre Quick Export con la máscara de zona segura puesta, o con subtítulos Whip livianos. Un botón arregla las dos cosas.' }
+                ? { en: 'Whip captions keep a light blur while you edit and play smoothly. The video comes out with the full one.',
+                    es: 'Los subtítulos Whip llevan un desenfoque liviano mientras editás y se reproducen fluidos. El video sale con el completo.' }
                 : { en: '12 built-in presets with their fonts, updates from the panel.', es: '12 presets incluidos con sus fuentes, actualizaciones desde el panel.' } })),
         installUpdate: () => wait(1200).then(() => {
             root.__mockPending = '0.2.0';

@@ -13,7 +13,7 @@
             download: 'Download the latest version', needs: 'Free · Pro coming soon · Windows · DaVinci Resolve Studio 21',
             back: 'Previous step', next: 'Next step', play: 'Play', pause: 'Pause', count: 'Step {n} of {total}',
             console: [
-                '[Cap-o-matic] Cap-o-matic 0.2.29 is installed.',
+                '[Cap-o-matic] Cap-o-matic 0.2.30 is installed.',
                 '[Cap-o-matic] Fonts installed: Kanit Black, Outfit ExtraBold.',
                 '[Cap-o-matic] Restart DaVinci Resolve, then open Workspace > Workflow Integrations > Cap-o-matic.'
             ],
@@ -37,7 +37,7 @@
             download: 'Descargá la última versión', needs: 'Gratis · Pro muy pronto · Windows · DaVinci Resolve Studio 21',
             back: 'Paso anterior', next: 'Paso siguiente', play: 'Reproducir', pause: 'Pausa', count: 'Paso {n} de {total}',
             console: [
-                '[Cap-o-matic] Cap-o-matic 0.2.29 está instalado.',
+                '[Cap-o-matic] Cap-o-matic 0.2.30 está instalado.',
                 '[Cap-o-matic] Fuentes instaladas: Kanit Black, Outfit ExtraBold.',
                 '[Cap-o-matic] Reinicia DaVinci Resolve y abre Workspace > Workflow Integrations > Cap-o-matic.'
             ],
@@ -459,7 +459,7 @@
                 // Settings is the rail's last button.
                 await press(() => [...pd().querySelectorAll('.rail .nav')].pop());
                 await press(buttonWithText(pt('up.check')));
-                await waitFor(() => buttonWithText(pt('up.install', { v: '0.2.30' }))());
+                await waitFor(() => buttonWithText(pt('up.install', { v: '0.2.31' }))());
                 await wait(1600);
                 $('end').classList.add('show');
                 await moveTo(REST, 600);
