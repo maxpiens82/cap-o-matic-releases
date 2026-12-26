@@ -6,15 +6,16 @@
 })(this, function () {
     'use strict';
 
-    // Each key strips its mark; Spanish opening marks go with their closing partners.
+    // Each key strips its mark; Spanish opening marks go with their closing partners. A mark between
+    // two digits is part of the number: 185.000 and 3,5 came out as 185000 and 35 (2026-12-25).
     const MARKS = [
-        { key: '.', label: '.', re: /[.…]/g },
-        { key: ',', label: ',', re: /,/g },
+        { key: '.', label: '.', re: /(?<!\d)[.…]|[.…](?!\d)/g },
+        { key: ',', label: ',', re: /(?<!\d),|,(?!\d)/g },
         { key: '!', label: '! ¡', re: /[!¡]/g },
         { key: '?', label: '? ¿', re: /[?¿]/g },
         { key: '"', label: '“ ”', re: /["“”«»]/g },
         { key: '—', label: '—', re: /[—–]/g },
-        { key: ':', label: ':', re: /:/g },
+        { key: ':', label: ':', re: /(?<!\d):|:(?!\d)/g },
         { key: ';', label: ';', re: /;/g }
     ];
 

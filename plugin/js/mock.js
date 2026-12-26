@@ -10,7 +10,12 @@
     // that language, every bundled font "installed" and loaded as web fonts.
     const tour = (/[?&]tour=(en|es)\b/.exec(root.location ? root.location.search : '') || [])[1] || null;
     const prefix = tour ? 'cap-tour:' : 'cap-mock:';
-    if (tour && root.document) {
+    // ?plan=free|pro: the panel as each version shows it (none: as before licenses). ?missing=Anton:
+    // without that font, to see the warning.
+    const query = root.location ? new URLSearchParams(root.location.search) : new Map();
+    const missing = query.get('missing') || '';
+    const bundled = () => Object.entries(root.CapCore.builtins.fonts()).map(([family, styles]) => ({ family, styles })).filter((f) => f.family !== missing);
+    if (root.document) {
         const link = root.document.createElement('link');
         link.rel = 'stylesheet';
         link.href = '../tour/fonts.css';
@@ -19,7 +24,9 @@
     const store = {
         get: (k, d) => {
             try {
-                return JSON.parse(localStorage.getItem(prefix + k)) || d;
+                // Anything but an object or a list is dropped, as store.js does.
+                const v = JSON.parse(localStorage.getItem(prefix + k));
+                return v && typeof v === 'object' ? v : d;
             } catch (e) {
                 return d;
             }
@@ -79,33 +86,13 @@
             rules: { maxWords: 4, maxChars: 28, lines: 1, sentenceBreak: true, pauseBreak: true, pauseSeconds: 0.4 }
         })),
         saveSettings: (s) => ok(store.set('settings', s)),
-        // Montserrat and Poppins are "installed"; Anton isn't, to show the font warning.
-        fonts: () => ok(['Arial', 'Montserrat ExtraBold', 'Montserrat Regular', 'Poppins Bold', 'Bebas Neue Regular', 'Archivo Black Regular']),
-        // Anton is left out to show the "not installed" path; the rest of the bundled fonts are in.
-        fontFamilies: () => ok(tour ? [
-            { family: 'Anton', styles: ['Regular'] },
-            { family: 'Archivo Black', styles: ['Regular'] },
-            { family: 'Bangers', styles: ['Regular'] },
-            { family: 'Bebas Neue', styles: ['Regular'] },
-            { family: 'Inter', styles: ['SemiBold'] },
-            { family: 'Montserrat', styles: ['Medium', 'ExtraBold'] },
-            { family: 'Poppins', styles: ['Bold'] },
-            { family: 'Space Mono', styles: ['Bold'] },
-            { family: 'TikTok Sans', styles: ['SemiBold'] }
-        ] : [
-            { family: 'Archivo Black', styles: ['Regular'] },
-            { family: 'Bangers', styles: ['Regular'] },
-            { family: 'Inter', styles: ['Regular', 'SemiBold', 'Bold'] },
-            { family: 'Space Mono', styles: ['Regular', 'Bold'] },
-            { family: 'TikTok Sans', styles: ['Regular', 'SemiBold', 'Bold'] },
+        fonts: () => ok(['Arial Regular', 'Georgia Regular'].concat(bundled().flatMap((f) => f.styles.map((x) => `${f.family} ${x}`)))),
+        fontFamilies: () => ok(bundled().concat(tour ? [] : [
             { family: 'Arial', styles: ['Regular', 'Italic', 'Bold', 'Bold Italic', 'Black'] },
-            { family: 'Bebas Neue', styles: ['Regular'] },
             { family: 'Georgia', styles: ['Regular', 'Italic', 'Bold', 'Bold Italic'] },
-            { family: 'Impact', styles: ['Regular'] },
-            { family: 'Montserrat', styles: ['Light', 'Regular', 'Medium', 'SemiBold', 'Bold', 'ExtraBold', 'Black'] },
-            { family: 'Poppins', styles: ['Regular', 'Medium', 'SemiBold', 'Bold', 'ExtraBold'] },
             { family: 'Segoe UI', styles: ['Light', 'Regular', 'Semibold', 'Bold', 'Black'] }
-        ]),
+        ]).sort((a, b) => a.family.localeCompare(b.family))),
+        fontsNoBlank: (faces) => ok(faces.filter(([family]) => ['Lilita One', 'Titan One'].includes(family))),
         presets: () => ok(store.get('presets', [])),
         savePresets: (list) => ok(store.set('presets', list)),
         exportPreset: (p) => {
@@ -181,14 +168,26 @@
             return { ok: true, data: Object.assign({ placed: n, track: 2, ids: opts.clips.map((c, i) => `mock-${i}`), newTrack: opts.track === 'new', replaced }, cache) };
         },
         // Light editing: the delivered Whip captions with their motion blur off. Set __mockPage to
-        // 'deliver' from the console to see the reminder Resolve's Deliver page brings.
+        // 'deliver' from the console, and back to 'edit', to see it go off for an export and return.
         whipBlur: (on) => wait(150).then(() => {
             const n = on ? root.__mockLight || 0 : root.__mockLastDeliver && root.__mockLastDeliver.look.style === 'whip' ? root.__mockPlaced || 0 : 0;
             root.__mockLight = on ? 0 : n;
             return ok({ changed: n, failed: 0, cancelled: false });
         }),
-        lightCount: () => ok(root.__mockLight || 0),
-        page: () => ok(root.__mockPage || 'edit'),
+        // __mockDialog: a window of Resolve's is open for that long (ms), and it doesn't answer.
+        page: () => wait(root.__mockDialog || 0).then(() => ok({ page: root.__mockPage || 'edit', timeline: 'mock', light: !!root.__mockLight, mask: !!root.__mockGuide })),
+        exportReady: (giveBack) => wait(300).then(() => {
+            const n = root.__mockLight || 0;
+            root.__mockLight = 0;
+            if (n && giveBack) root.__mockBack = n;
+            return ok({ changed: n, failed: 0, rendering: false });
+        }),
+        lightAgain: () => wait(root.__mockBack ? 300 : 5).then(() => {
+            const n = root.__mockBack || 0;
+            if (n) root.__mockLight = n;
+            root.__mockBack = 0;
+            return ok({ changed: n, failed: 0 });
+        }),
         attention: () => ok(true),
         // The project's render cache (Whip captions cache with it on): starts off, as in the crash lab.
         renderCacheOn: () => wait(150).then(() => {
@@ -271,6 +270,7 @@
             root.__mockMoved = {};
             return { ok: true, data: Object.assign({ updated: n, replaced: true, before, ids: opts.clips.map((c, i) => `mock-m${i}`), track: 2 }, cache) };
         },
+        finishLeft: () => ok(root.__mockLeft || null),
         rememberTests: (ids) => ok((ids || []).length),
         // Where the delivered clips sit (resolve.js placedTimes): as placed, unless the console says
         // one was moved and stretched by hand, e.g. __mockMoved = { 'mock-3': { track: 3, start: 400, end: 460 } }.
@@ -298,6 +298,12 @@
             const cache = opts.look && opts.look.style === 'whip' ? { renderCache: root.__mockRenderCache || 'none' } : {};
             return ok(Object.assign({ updated: n, swapped, placed, cancelled: false }, cache));
         },
+        // A made-up room, in the timeline's shape.
+        snapshot: () => wait(80).then(() => {
+            root.__mockShots = (root.__mockShots || 0) + 1;
+            const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 160" preserveAspectRatio="xMidYMid slice"><rect width="90" height="160" fill="#cbbfae"/><rect y="105" width="90" height="55" fill="#8a6a4c"/><rect x="12" y="25" width="38" height="50" fill="#e9f3f8"/><rect x="8" y="88" width="62" height="32" rx="5" fill="#5f7484"/></svg>';
+            return ok({ url: 'data:image/svg+xml,' + encodeURIComponent(svg), captions: false });
+        }),
         // __mockRender({ state: 'start', guide: true }) from the console shows the render warning.
         guide: (want) => {
             root.__mockGuide = !!want;
@@ -325,14 +331,14 @@
                 return ok(null);
             }
         },
-        // The tour stages two real releases (0.2.25 installed, 0.2.26 offered, with its notes made short).
-        appInfo: () => ok({ version: tour ? '0.2.25' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic' }),
+        // The tour stages two real releases (0.2.29 installed, 0.2.30 offered, with its notes made short).
+        appInfo: () => ok({ version: tour ? '0.2.29' : '0.1.0', dataDir: '%APPDATA%\\Cap-o-matic', plan: query.get('plan') || undefined }),
         // Updates as an installed copy sees them; 0.2.0 is "available".
-        updateState: () => ok({ version: tour ? '0.2.25' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
-        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.25' : '0.1.0', latest: tour ? '0.2.26' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-12-04' : '2026-10-14',
+        updateState: () => ok({ version: tour ? '0.2.29' : '0.1.0', installed: true, pending: root.__mockPending || null, uninstalling: false }),
+        checkUpdate: () => wait(600).then(() => ok({ current: tour ? '0.2.29' : '0.1.0', latest: tour ? '0.2.30' : '0.2.0', newer: !root.__mockPending, date: tour ? '2026-12-26' : '2026-10-14',
             notes: tour
-                ? { en: 'Update rewrites only the captions you changed. Captions are one set on any track: move, stretch or overlap them, and your transitions stay. Whip exits travel further and fade the way they came in.',
-                    es: 'Actualizar reescribe solo los subtítulos que cambiaste. Los subtítulos son un solo conjunto en cualquier pista: movelos, estiralos o superponelos, y tus transiciones se quedan. Las salidas de Whip llegan más lejos y se desvanecen como entraron.' }
+                ? { en: 'A reminder when Quick Export opens with the safe-zone mask on, or with light Whip captions. One button fixes both.',
+                    es: 'Un aviso cuando se abre Quick Export con la máscara de zona segura puesta, o con subtítulos Whip livianos. Un botón arregla las dos cosas.' }
                 : { en: '12 built-in presets with their fonts, updates from the panel.', es: '12 presets incluidos con sus fuentes, actualizaciones desde el panel.' } })),
         installUpdate: () => wait(1200).then(() => {
             root.__mockPending = '0.2.0';

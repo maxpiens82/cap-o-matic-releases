@@ -56,5 +56,27 @@
         return out;
     }
 
-    return { isCopyName, sameAudio, rank, likelyOriginal, carryOver };
+    // A timeline's saved data with only what the panel can work with: a caption without words, a word
+    // without its times or a transcript without words would stop it from opening. The same object
+    // when there's nothing to drop.
+    const isWord = (w) => !!w && typeof w.text === 'string' && Number.isFinite(w.start) && Number.isFinite(w.end);
+    const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    function clean(data) {
+        if (!isObject(data)) return null;
+        const wordsOk = (list) => Array.isArray(list) && list.every(isWord);
+        const captionOk = (c) => isObject(c) && wordsOk(c.words) && c.words.length > 0 && (c.pruned === undefined || wordsOk(c.pruned));
+        const tr = data.transcript;
+        const out = Object.assign({}, data);
+        if (tr != null && !(isObject(tr) && wordsOk(tr.words))) {
+            out.transcript = isObject(tr) && Array.isArray(tr.words) && tr.words.some(isWord) ? Object.assign({}, tr, { words: tr.words.filter(isWord) }) : null;
+        }
+        if (data.captions !== undefined && !(Array.isArray(data.captions) && data.captions.every(captionOk))) {
+            out.captions = (Array.isArray(data.captions) ? data.captions : []).filter((c) => isObject(c) && Array.isArray(c.words) && c.words.some(isWord))
+                .map((c) => Object.assign({}, c, { words: c.words.filter(isWord), lineBreak: null }, c.pruned === undefined ? {} : { pruned: (Array.isArray(c.pruned) ? c.pruned : []).filter(isWord) }));
+        }
+        for (const k of ['delivered', 'look', 'rules']) if (data[k] != null && !isObject(data[k])) delete out[k];
+        return Object.keys(out).length === Object.keys(data).length && Object.keys(out).every((k) => out[k] === data[k]) ? data : out;
+    }
+
+    return { isCopyName, sameAudio, rank, likelyOriginal, carryOver, clean };
 });

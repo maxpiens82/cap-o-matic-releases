@@ -26,7 +26,7 @@
         busy: null,
         bin: null,
         binLoading: false,
-        filter: 'All',
+        filter: 'all',
         query: '',
         message: null,
         editMode: 'group',
@@ -51,10 +51,16 @@
         const res = await api[name](...args);
         if (!res || !res.ok) {
             const key = res && res.code ? `err.${res.code}` : null;
-            throw new Error(key && window.i18n.has(key) ? t(key, res.vars || undefined) : res ? res.error : t('err.noAnswer'));
+            // Resolve has another timeline open: the panel goes to it (init's timer).
+            if (res && (res.code === 'otherTimeline' || res.code === 'timelineChanged')) S.stale = true;
+            throw Object.assign(new Error(key && window.i18n.has(key) ? t(key, res.vars || undefined) : res ? res.error : t('err.noAnswer')), { vars: (res && res.vars) || null });
         }
         return res.data;
     }
+
+    // The timeline the panel is working on: what changes Resolve carries it, so it's refused if
+    // another one is open by then (resolve.js timeline).
+    const timelineId = () => (S.key ? S.key.split('|')[1] : null);
 
     function flash(text, err) {
         S.message = text ? { text, err: !!err } : null;
@@ -111,6 +117,13 @@
         call('saveTimelineData', pid, tid, S.data).catch((e) => flash(e.message, true));
     }
 
+    // What saveDataSoon still holds, now: before S.data becomes another timeline's, and on closing.
+    function saveDataNow() {
+        if (saveTimer) saveData();
+        clearTimeout(saveTimer);
+        saveTimer = null;
+    }
+
     // ------------------------------------------------------------ duplicated timelines
     // Resolve gives a duplicated timeline a new id, and Cap-o-matic keeps its data per id, so a copy
     // opens empty (owner, 2026-11-28: the spelling fixes stayed with the original). The project's
@@ -152,7 +165,7 @@
         S.confirmCopy = null;
         const [pid] = S.key.split('|');
         try {
-            const data = await call('timelineData', pid, src.id);
+            const data = Core.copies.clean(await call('timelineData', pid, src.id));
             if (!data) throw new Error(t('cp.gone', { name: src.name }));
             S.data = Object.assign(EMPTY_DATA(), Core.copies.carryOver(data, src));
             // Its look too; an original saved before 0.2.19 has none, so this one keeps its own.
@@ -177,7 +190,7 @@
     // "Looks like a copy of …": shown at the top of every working screen until used or dismissed.
     function copyOfferNote() {
         const o = S.copyOffer;
-        if (!o || S.data.transcript || S.data.captions.length || S.screen === 'settings' || S.screen === 'presets') return null;
+        if (!o || S.data.transcript || S.data.captions.length || S.screen === 'settings') return null;
         return h('div', { class: 'copy-offer' }, note([
             h('span', null, t(o.sameAudio ? 'cp.offer' : 'cp.offerMoved', { name: o.name, words: o.words, captions: o.captions })), ' ',
             h('button', { type: 'button', class: 'btn small primary', onclick: () => copyFrom(o) }, t('cp.use')), ' ',
@@ -226,18 +239,22 @@
         lookHist.future = [];
         S.live = false;
         if (!S.key) return;
-        const [pid, tid] = S.key.split('|');
+        const key = S.key;
+        const [pid, tid] = key.split('|');
         S.loadingData = true;
         try {
-            const saved = await call('timelineData', pid, tid);
+            const saved = Core.copies.clean(await call('timelineData', pid, tid));
+            if (S.key !== key) return; // another timeline by now, loading its own
             if (saved) S.data = Object.assign(EMPTY_DATA(), saved);
             // Its test captions, known again after a restart (resolve.js rememberTests).
             if (Array.isArray(S.data.testIds) && S.data.testIds.length) call('rememberTests', S.data.testIds).catch(() => {});
         } catch (e) {
             flash(e.message, true);
         } finally {
-            S.loadingData = false;
+            if (S.key === key) S.loadingData = false;
         }
+        // A delivery here that never ended (the panel closed, or Resolve went down, halfway): undone now.
+        if (S.key === key) finishLeft(key);
         // Its own look, if it has one; else it keeps the last one used, saved with it on the next change.
         if (S.data.look) applyTimelineLook(S.data.look);
         else S.data.look = JSON.parse(lookSnapshot());
@@ -245,10 +262,23 @@
         if (!S.data.transcript && !S.data.captions.length) setTimeout(() => loadCopySources(true), 0);
         if (!S.data.transcript) {
             try {
-                S.existing = await call('existingTranscription');
+                const existing = await call('existingTranscription', tid);
+                if (S.key === key) S.existing = existing;
             } catch (e) {
-                S.existing = null;
+                if (S.key === key) S.existing = null;
             }
+        }
+    }
+
+    async function finishLeft(key) {
+        try {
+            const res = await call('finishLeft', key.split('|')[1]);
+            if (!res || S.key !== key) return;
+            followSwaps(res.swapped);
+            flash(t('de.recovered', res), true);
+            loadTracks();
+        } catch (e) {
+            if (S.key === key && !S.stale) flash(e.message, true);
         }
     }
 
@@ -257,20 +287,31 @@
     // and dragging to select letters selected the whole panel instead (owner, 2026-12-02, Edit →
     // Spelling). A change is drawn once the mouse button is up.
     async function refresh(quiet) {
-        if (S.busy) return;
+        // While something is under way its result belongs to the timeline shown: afterwards, then.
+        if (S.busy) {
+            S.stale = true;
+            return;
+        }
+        S.stale = false;
         const was = quiet && S.connected === true ? JSON.stringify(S.ctx) : null;
         if (!quiet) {
             S.connected = null;
             renderHeader();
         }
         try {
-            S.ctx = await call('context');
+            const ctx = await call('context');
+            if (S.busy) { // started meanwhile
+                S.stale = true;
+                return;
+            }
+            S.ctx = ctx;
             S.connected = true;
             S.error = null;
             if (S.ctx.project && typeof S.ctx.project.renderCache === 'string') S.cacheOff = S.ctx.project.renderCache === 'none';
             const tl = S.ctx.timeline;
             const key = tl && S.ctx.project ? `${S.ctx.project.id}|${tl.id}` : null;
             if (key !== S.key) {
+                saveDataNow();
                 S.key = key;
                 S.bin = null;
                 await loadTimelineData();
@@ -544,7 +585,7 @@
             onclick: () => go(key)
         }, icon(key), h('span', null, t('nav.' + key)));
         $('rail').setAttribute('aria-label', t('nav.steps'));
-        $('rail').replaceChildren(...STEPS.map(item), h('div', { class: 'spacer' }), item('presets'), item('settings'));
+        $('rail').replaceChildren(...STEPS.map(item), h('div', { class: 'spacer' }), item('settings'));
     }
 
     function primary(text, onclick, disabled) {
@@ -555,13 +596,15 @@
         let msg = '';
         let actions = [];
         const caps = S.data.captions.length;
-        // Resolve turned to its Deliver page with light Whip captions on the timeline (watchPage).
+        // Light Whip captions the panel couldn't make final on Resolve's Deliver page (watchPage), or that
+        // went out in a render. Or a dialog of Resolve's is up, with those or the safe-zone mask there.
         if (S.lightAsk && !S.progress) {
-            const ask = t('de.lightAsk', { n: S.lightAsk });
+            const { dialog, light, mask } = S.lightAsk;
+            const ask = t(dialog ? (mask ? (light ? 'de.bothDialog' : 'de.maskDialog') : 'de.lightDialog') : S.lightAsk.rendered ? 'de.lightRender' : 'de.lightAsk', { n: S.lightAsk.n });
             $('footer').replaceChildren(h('div', { class: 'bar' },
                 h('span', { class: 'msg err', title: ask }, ask),
-                h('button', { type: 'button', class: 'btn ghost', onclick: () => { S.lightAsk = 0; renderFooter(); } }, t('de.lightLater')),
-                primary(t('de.makeFinal'), makeFinal, !!S.busy)));
+                h('button', { type: 'button', class: 'btn ghost', onclick: () => { S.lightAsk = null; renderFooter(); } }, t('de.lightLater')),
+                primary(t(!mask ? (dialog ? 'de.finalShort' : 'de.makeFinal') : light ? 'de.bothOff' : 'de.maskOff'), mask ? () => maskOff(light) : makeFinal, !!S.busy)));
             return;
         }
         if (S.screen === 'style') {
@@ -620,7 +663,7 @@
     }
 
     function renderScreen() {
-        const views = { style: viewStyle, transcribe: viewTranscribe, edit: viewEdit, deliver: viewDeliver, presets: () => h('div', null, viewPresets()), settings: viewSettings };
+        const views = { style: viewStyle, transcribe: viewTranscribe, edit: viewEdit, deliver: viewDeliver, settings: viewSettings };
         pvTimers.forEach(clearInterval);
         pvTimers = [];
         renderHeaderToggles(); // they follow the style, busy and light editing
@@ -661,15 +704,31 @@
         return Core.builtins.nameOf(p, S.settings.language);
     }
 
+    // How a base style moves, in the panel's language ("Highlight" is a name for us).
+    function animName(id) {
+        return t('anim.' + id);
+    }
+
+    // The key S.settings.preset keeps: a built-in's id, or "mine:" and the name of one of yours.
+    function presetKey(p) {
+        return p.builtin ? p.id : 'mine:' + p.name;
+    }
+
+    function currentPreset() {
+        const key = S.settings.preset;
+        if (!key) return null;
+        return Core.builtins.BUILTINS.find((p) => p.id === key) || presetList().find((p) => presetKey(p) === key) || null;
+    }
+
     function currentStyleName() {
         const st = S.settings.style;
         if (st.source === 'bin') return st.name || '—';
         const found = window.STARTER_STYLES.find((s) => s.id === st.id);
-        const preset = S.settings.preset && Core.builtins.BUILTINS.find((p) => p.id === S.settings.preset);
-        if (preset && found) return `${presetName(preset)} (${found.name})`;
+        const preset = currentPreset();
+        if (preset) return presetName(preset);
         // Whip without a preset: which of its patterns.
-        if (found && found.whip) return `${found.name} · ${t('whip.' + Core.whip.settings(look().whip).pattern)}`;
-        return found ? found.name : '—';
+        if (found && found.whip) return `${animName('whip')} · ${t('whip.' + Core.whip.settings(look().whip).pattern)}`;
+        return found ? animName(found.id) : '—';
     }
 
     function setStyle(style) {
@@ -690,39 +749,33 @@
                     S.styleSource = v;
                     renderScreen();
                 })),
-            source === 'pack' ? viewPack() : viewBin());
+            source === 'pack' ? viewGallery() : viewBin());
     }
 
-    function viewPack() {
+    // Every preset in one place: yours first, then the built-in ones by family (builtins.GROUPS).
+    function viewGallery() {
         ensureFamilies();
-        const presetGrid = h('div', { class: 'tiles' });
-        const whipGrid = h('div', { class: 'tiles' });
-        const grid = h('div', { class: 'tiles' });
-        const presetHead = h('p', { class: 'sub-head' }, t('style.presets'));
-        // Whip's presets after the others, under their own heading: twelve patterns of one style.
-        const whipHead = h('p', { class: 'sub-head' }, t('style.whipPresets'));
-        const baseHead = h('p', { class: 'sub-head' }, t('style.bases'));
-        const empty = h('p', { class: 'hint', hidden: true }, t('style.none'));
+        const mine = presetList();
+        const lists = h('div', null);
         const fill = () => {
             const q = S.query.trim().toLowerCase();
-            const match = (styleId, name) => {
-                const s = window.STARTER_STYLES.find((x) => x.id === styleId);
-                return !!s && (S.filter === 'All' || s.tags.includes(S.filter)) && (!q || name.toLowerCase().includes(q));
-            };
-            const found = Core.builtins.BUILTINS.filter((p) => match(p.style.id, presetName(p)));
-            const presets = found.filter((p) => p.style.id !== 'whip');
-            const whips = found.filter((p) => p.style.id === 'whip');
-            const list = window.STARTER_STYLES.filter((s) => match(s.id, s.name));
-            presetGrid.replaceChildren(...presets.map(presetTile));
-            whipGrid.replaceChildren(...whips.map(presetTile));
-            grid.replaceChildren(...list.map(tile));
-            requestAnimationFrame(() => fitTiles(presetGrid));
-            presetHead.hidden = presetGrid.hidden = !presets.length;
-            whipHead.hidden = whipGrid.hidden = !whips.length;
-            baseHead.hidden = grid.hidden = !list.length;
-            empty.hidden = found.length + list.length > 0;
+            const named = (p) => !q || presetName(p).toLowerCase().includes(q);
+            const shown = (id) => S.filter === 'all' || S.filter === id;
+            const out = [];
+            if (shown('mine') && (mine.length || S.filter === 'mine')) {
+                const list = mine.filter(named);
+                out.push(h('p', { class: 'sub-head' }, t('se.yourPresets')),
+                    list.length ? h('div', { class: 'tiles' }, list.map(ownTile)) : h('p', { class: 'hint' }, t(q ? 'style.none' : 'se.noPresets')));
+                if (!q) out.push(presetTools(mine));
+            }
+            for (const g of Core.builtins.GROUPS) {
+                const list = shown(g) ? Core.builtins.BUILTINS.filter((p) => p.group === g && named(p)) : [];
+                if (list.length) out.push(h('p', { class: 'sub-head' }, t('group.' + g), h('span', { class: 'sub-note' }, t('group.' + g + '.note'))), h('div', { class: 'tiles' }, list.map(presetTile)));
+            }
+            lists.replaceChildren(...(out.length ? out : [h('p', { class: 'hint' }, t('style.none'))]));
+            requestAnimationFrame(() => fitTiles(lists));
         };
-        const chips = h('div', { class: 'chips' }, window.STYLE_FILTERS.map((f) => h('button', {
+        const chips = h('div', { class: 'chips' }, ['all', 'mine', ...Core.builtins.GROUPS].map((f) => h('button', {
             type: 'button',
             class: 'chip' + (S.filter === f ? ' on' : ''),
             'aria-pressed': String(S.filter === f),
@@ -730,32 +783,36 @@
                 S.filter = f;
                 renderScreen();
             }
-        }, t('tag.' + f))));
+        }, t('group.' + f))));
         fill();
         return h('div', null,
             h('div', { class: 'pad stack', style: 'padding-bottom:4px' },
                 h('label', { class: 'search' }, icon('search', 14),
                     h('input', {
-                        type: 'search', value: S.query, placeholder: t('style.search'), 'aria-label': t('style.search'),
+                        id: 'styleSearch', type: 'search', value: S.query, placeholder: t('style.search'), 'aria-label': t('style.search'),
                         oninput: (e) => {
                             S.query = e.target.value;
                             fill();
                         }
                     })),
                 chips),
-            presetHead, presetGrid, whipHead, whipGrid, baseHead, grid, empty);
+            lists);
     }
 
-    // Shrinks a card's sample line that is wider than its stage (Whip's stills fit themselves).
+    // The words of a card, as big as its stage holds them (Whip's stills fit themselves).
     function fitTiles(root) {
-        for (const stage of root.querySelectorAll('.stage')) {
-            const line = stage.firstElementChild;
-            const room = stage.clientWidth - 12;
-            if (line && line.tagName !== 'CANVAS' && line.offsetWidth > room) line.style.fontSize = `${((parseFloat(line.style.fontSize) * room) / line.offsetWidth).toFixed(2)}px`;
-        }
+        for (const el of root.querySelectorAll('.tile')) if (el.fitSample) el.fitSample();
     }
 
-    // The sample line in a case mode: "MIRA ESTA PARTE", "mira esta parte" or "Mira esta parte".
+    // Behind a card's words, a blurred shot: every preset its own light, the same each time.
+    function stageOf(p) {
+        let n = 0;
+        for (const ch of p.id || p.name) n = (n * 31 + ch.codePointAt(0)) % 360;
+        return `background:radial-gradient(90% 120% at 25% 15%, hsl(${n} 26% 40%), transparent 70%), radial-gradient(80% 110% at 85% 90%, hsl(${(n + 50) % 360} 30% 27%), transparent 72%), hsl(${(n + 20) % 360} 24% 17%);`;
+    }
+
+    // The sample line in a case mode, for presets without words of their own: "MIRA ESTA PARTE",
+    // "mira esta parte" or "Mira esta parte".
     function sampleWords(caseMode) {
         const words = t('style.sample').split('|').map((w) => w.toLocaleLowerCase());
         if (caseMode === 'upper') return words.map((w) => w.toLocaleUpperCase());
@@ -763,97 +820,127 @@
         return words;
     }
 
-    // A built-in preset as a gallery card, painted like the Deliver preview: its font, colours,
-    // outline, box and shadow on its base style. Choosing it applies the whole preset.
+    // A card's lines of { text, on }: the preset's sample, or the standard one cut to its rules.
+    function sampleLines(p, caseMode) {
+        const own = Core.builtins.sampleOf(p, S.settings.language);
+        if (own) return own;
+        const all = sampleWords(caseMode);
+        if (p.rules && p.rules.maxWords === 1) return [[{ text: all[1], on: true }]];
+        return [[{ text: all[0], on: false }, { text: all[1], on: true }], [{ text: all[2], on: false }]];
+    }
+
+    // A preset as a gallery card, painted like the Deliver preview: its font, colours, outline, box
+    // and shadow on its base style, with words that suit it. Choosing it applies the whole preset.
     function presetTile(p) {
-        const st = window.STARTER_STYLES.find((x) => x.id === p.style.id);
+        const st = p.style && p.style.source === 'pack' ? window.STARTER_STYLES.find((x) => x.id === p.style.id) : null;
         const L = Object.assign({}, DEFAULT_LOOK, p.look);
-        if (st.whip) return whipPresetTile(p, st, L);
-        const has = installed(L.font);
-        const fStyle = fontStyleFor(L.font, L.fontStyle);
-        // Sized as the preset sits in the frame, relative to the starter cards (Montserrat at 137);
-        // fitTiles shrinks a line too wide for its card. Shadows scaled to match.
-        const ms = lineOf('Montserrat', 'ExtraBold');
-        const line = lineOf(L.font, fStyle);
-        const px = (14 * ms * Math.max(0.95, Math.min(1.4, L.size / 137))) / line;
-        const paintLook = lookPaint(L, st, false, (px * line) / (Core.fonts.LINE_PER_SIZE * (L.size / 1000) * 1080), line, true);
-        const one = p.rules.maxWords === 1;
-        const all = sampleWords(L.caseMode);
-        // Typewriter: the line caught mid-word, as on its starter card.
-        const words = one ? [all[1]] : st.typing ? [all[0], all[1].slice(0, Math.ceil(all[1].length / 2))] : all;
-        const active = one ? 0 : 1;
-        const on = S.settings.preset === p.id;
-        const spans = words.map((w) => h('span', null, w));
-        // Moving (cardMotion): the spoken word walks the line, painted as the Deliver preview paints it.
-        const moving = lookPaint(L, st, false, (px * line) / (Core.fonts.LINE_PER_SIZE * (L.size / 1000) * 1080), line, false);
-        const paint = (a) => spans.forEach((sp, i) => {
-            const P = a < 0 ? paintLook : moving;
-            const now = a < 0 ? active : a;
-            sp.style.cssText = P.shade(P.word(i, now) + fontDecl(L.font, fStyle), i === now);
-        });
-        paint(-1);
-        const btn = h('button', {
-            type: 'button', class: 'tile' + (on ? ' on' : ''), 'aria-pressed': String(on), 'data-preset': p.id,
-            title: has ? '' : t('de.fontNotInstalled', { font: L.font }),
-            onclick: () => applyPreset(p)
-        },
-        h('span', { class: 'stage', style: `background:${st.stage}` },
-            h('span', { style: paintLook.line + `font-size:${px.toFixed(2)}px;` }, ...spans)),
-        h('span', { class: 'tile-meta' }, h('span', { class: 'n' }, presetName(p)),
-            h('span', { class: 't' + (has ? '' : ' missing') }, has ? `${st.name} · ${L.font}` : t('de.fontNotInstalled', { font: L.font }))));
-        // Typewriter's card shows a line caught mid-word; it stays a still.
-        return st.typing ? btn : wordCycle(btn, words.length, paint);
-    }
-
-    // A Whip preset's card: a still of its pattern placing the sample words in its font, colours
-    // and finish, the middle word painted with its brush (one word for a pattern that holds one).
-    function whipPresetTile(p, st, L) {
         const font = L.font || 'Montserrat';
-        const has = installed(font);
-        const pattern = Core.whip.settings(L.whip).pattern;
-        const all = sampleWords(L.caseMode);
-        const b = p.brush || {};
-        const emph = b.color ? { color: b.color, size: b.size || 1, font: b.font || '', fontStyle: b.fontStyle || '' } : null;
-        const words = Core.whip.PATTERNS[pattern].maxWords < 3
-            ? [{ text: all[1], emph }]
-            : all.map((text, i) => ({ text, emph: i === 1 ? emph : null }));
-        const on = S.settings.preset === p.id;
-        const still = whipStill(L, words);
-        return cardMotion(h('button', {
-            type: 'button', class: 'tile' + (on ? ' on' : ''), 'aria-pressed': String(on), 'data-preset': p.id,
-            title: has ? '' : t('de.fontNotInstalled', { font }),
+        const has = !st || installed(font);
+        const on = S.settings.preset === presetKey(p);
+        const free = plan() === 'free';
+        const card = (stage, attrs) => h('button', Object.assign({
+            type: 'button', class: 'tile' + (on ? ' on' : ''), 'aria-pressed': String(on), 'data-preset': presetKey(p),
+            title: has ? `${presetName(p)} · ${font}` : t('de.fontNotInstalled', { font }),
             onclick: () => applyPreset(p)
-        },
-        h('span', { class: 'stage', style: `background:${st.stage}` }, still),
+        }, attrs),
+        h('span', { class: 'stage', style: stageOf(p) }, stage),
         h('span', { class: 'tile-meta' }, h('span', { class: 'n' }, presetName(p)),
-            h('span', { class: 't' + (has ? '' : ' missing') }, has ? `${st.name} · ${font}` : t('de.fontNotInstalled', { font })))), still.play, still.pause);
+            free && Core.plan.isPro(p) ? h('span', { class: 'pro-tag' }, 'PRO') : null,
+            h('span', { class: 't' + (has ? '' : ' missing') }, !has ? t('de.fontNotInstalled', { font }) : st ? animName(st.id) : t('style.binShort'))));
+        if (!st) return card(h('span', { class: 'stage-name' }, (p.style && p.style.name) || presetName(p)));
+
+        const lines = sampleLines(p, L.caseMode);
+        const words = lines.flat();
+        const b = p.brush || {};
+        if (st.whip) {
+            const emph = b.color ? { color: b.color, size: b.size || 1, font: b.font || '', fontStyle: b.fontStyle || '' } : null;
+            const still = whipStill(L, words.map((w) => ({ text: w.text, emph: w.on ? emph : null })));
+            return cardMotion(card(still), still.play, still.pause);
+        }
+        const fStyle = L.font ? fontStyleFor(L.font, L.fontStyle) : 'ExtraBold';
+        const lineNow = () => lineOf(font, fStyle);
+        // The word the preset paints by itself: the hook's look, or the brush's.
+        const painted = !p.painted ? null : L.hook && L.hook.on ? L.hook : b;
+        const paintedCss = () => {
+            if (!painted) return '';
+            const s = painted.font ? painted.fontStyle || fontStyleFor(painted.font) : fStyle;
+            const size = Math.min(1.3, painted.size || 1) * (painted.font ? lineNow() / lineOf(painted.font, s) : 1);
+            return `color:${painted.color};font-size:${size.toFixed(3)}em;` + (painted.font ? fontDecl(painted.font, s) : '');
+        };
+        const spans = words.map((w) => h('span', null, w.text));
+        let k = 0;
+        const inner = h('span', null, ...lines.map((l, i) => [i ? h('br') : null, l.map(() => spans[k++])]));
+        // Data's number counts on its card too.
+        const cardCount = words.map((w) => (L.count && L.count.on ? Core.count.resolve(w.text, Object.assign({}, L.count, { lang: S.settings.language })) : null));
+        let px = 20;
+        let now = -1;
+        // now < 0: the still, its marked words as the spoken ones. Else the words come one by one, as
+        // the Deliver preview plays them. Shadows are scaled with the text.
+        const paint = (a) => {
+            now = a;
+            const line = lineNow();
+            const P = lookPaint(L, st, false, (px * line) / (Core.fonts.LINE_PER_SIZE * (L.size / 1000) * 1080), line, a < 0);
+            inner.style.cssText = P.line + `font-size:${px.toFixed(2)}px;`;
+            spans.forEach((sp, i) => {
+                const active = a < 0 ? words[i].on && !painted : i === a;
+                sp.style.cssText = P.shade(P.word(i, a < 0 ? (active ? i : -1) : a) + fontDecl(font, fStyle) + (painted && words[i].on ? paintedCss() : ''), active);
+                if (cardCount[i]) {
+                    const own = painted && words[i].on && painted.font ? [painted.font, painted.fontStyle || fontStyleFor(painted.font)] : [font, fStyle];
+                    if (active && a >= 0) playCount(sp, cardCount[i], 700, digitsOf(...own));
+                    else if (a < 0) {
+                        sp.countRun = null;
+                        sp.textContent = words[i].text;
+                    }
+                }
+            });
+        };
+        paint(-1);
+        const btn = card(inner);
+        btn.fitSample = () => {
+            const stage = inner.parentElement;
+            const box = inner.getBoundingClientRect();
+            if (!stage || !box.width || !box.height) return;
+            const next = Math.max(9, Math.min(38, px * Math.min((stage.clientWidth - 22) / box.width, (stage.clientHeight * 0.74) / box.height)));
+            if (Math.abs(next - px) < 0.2) return;
+            px = next;
+            paint(now);
+        };
+        // A font still loading measures as another one: fit again once it's in.
+        const wait = fontsPending([canvasFont({ family: font, style: fStyle }, 100)]);
+        if (wait) wait.then(() => requestAnimationFrame(() => { paint(now); btn.fitSample(); }));
+        return wordCycle(btn, words.length, paint);
     }
 
-    function tile(s) {
-        const st = S.settings.style;
-        const on = st.source === 'pack' && st.id === s.id && !S.settings.preset;
-        const word = (text, css) => h('span', { style: css }, text);
-        // Whip: the sample words scattered at different sizes, as its Constellation pattern has them.
-        const whipLook = () => Object.assign({}, DEFAULT_LOOK, { whip: Object.assign({}, Core.whip.DEFAULTS, { pattern: 'constellation' }) });
-        const sample = t('style.sample').split('|');
-        const still = s.whip ? whipStill(whipLook(), sampleWords('upper').map((text, i) => ({ text, emph: i === 1 ? { color: '#FFD93B', size: 1 } : null }))) : null;
-        const spans = s.whip ? [] : sample.map((w, i) => (s.typing
-            // Typewriter: the line caught mid-word.
-            ? word(i === 1 ? w.slice(0, Math.ceil(w.length / 2)) : w, s.base + (i === 2 ? 'visibility:hidden;' : ''))
-            : word(w, i === 1 ? s.act : s.base)));
-        const btn = h('button', {
-            type: 'button', class: 'tile' + (on ? ' on' : ''), 'aria-pressed': String(on),
-            onclick: () => setStyle({ source: 'pack', id: s.id })
-        },
-        h('span', { class: 'stage', style: `background:${s.stage}` }, still || h('span', { style: 'display:inline-block;' + (s.line || '') }, ...spans)),
-        h('span', { class: 'tile-meta' }, h('span', { class: 'n' }, s.name), h('span', { class: 't' }, s.tags.map((tag) => t('tag.' + tag)).join(' · '))));
-        if (still) return cardMotion(btn, still.play, still.pause);
-        if (s.typing) return btn;
-        // The spoken word walks the line; Pop hides the words not yet spoken.
-        return wordCycle(btn, sample.length, (a) => spans.forEach((sp, i) => {
-            const now = a < 0 ? 1 : a;
-            sp.style.cssText = (i === now ? s.act : s.base) + (a >= 0 && s.id === 'pop' && i > a ? 'visibility:hidden;' : '');
-        }));
+    // One of your presets: its card, with export and delete.
+    function ownTile(p) {
+        const list = presetList();
+        return h('div', { class: 'own-tile' }, presetTile(p), h('div', { class: 'own-actions' },
+            h('button', {
+                type: 'button', class: 'icon-btn', title: t('se.export'), 'aria-label': `${t('se.export')}: ${p.name}`,
+                onclick: async () => {
+                    try {
+                        const saved = await call('exportPreset', p);
+                        if (saved) flash(t('ed.exported', { path: saved }));
+                    } catch (e) {
+                        flash(e.message, true);
+                    }
+                }
+            }, icon('download', 14)),
+            S.confirmDelete === p.name
+                ? h('button', {
+                    type: 'button', class: 'btn small danger', onclick: () => {
+                        S.confirmDelete = null;
+                        savePresetList(list.filter((x) => x !== p));
+                        renderScreen();
+                    }
+                }, t('se.deleteConfirm'))
+                : h('button', {
+                    type: 'button', class: 'icon-btn', title: t('se.delete'), 'aria-label': `${t('se.delete')}: ${p.name}`,
+                    onclick: () => {
+                        S.confirmDelete = p.name;
+                        renderScreen();
+                    }
+                }, icon('trash', 14))));
     }
 
     async function scanBin() {
@@ -947,7 +1034,7 @@
             if (el) el.textContent = t('tr.busy', { s: Math.round((Date.now() - S.busy.since) / 1000) });
         }, 1000);
         try {
-            setTranscript(await call('transcribe', { audioTracks: tracks }));
+            setTranscript(await call('transcribe', { audioTracks: tracks, timelineId: timelineId() }));
         } catch (e) {
             flash(e.message, true);
         } finally {
@@ -961,7 +1048,7 @@
         S.busy = { since: Date.now() };
         render();
         try {
-            setTranscript(await call('readSubtitles', S.subTrack));
+            setTranscript(await call('readSubtitles', S.subTrack, timelineId()));
         } catch (e) {
             flash(e.message, true);
         } finally {
@@ -998,7 +1085,7 @@
         if (!tl) return h('div', { class: 'empty' }, h('strong', null, S.connected === false ? t('conn.bad') : ''), t('err.noTimeline'));
         const parts = [
             section(t('tr.source')),
-            h('div', { class: 'pad' }, seg([['audio', t('tr.audio'), false, t('tr.engineNote')], ['track', t('tr.track'), false, t('tr.estimated')], ['srt', t('tr.srt'), false, t('tr.estimated')], ['copy', t('tr.copy'), false, t('cp.hint')]], S.source, (v) => {
+            h('div', { class: 'pad' }, seg([['audio', t('tr.audio'), false, t('tr.engineNote')], ['track', t('tr.trackTab'), false, t('tr.estimated')], ['srt', t('tr.srt'), false, t('tr.estimated')], ['copy', t('tr.copy'), false, t('cp.hint')]], S.source, (v) => {
                 S.source = v;
                 if (v === 'copy') S.copySources = undefined; // read again: other timelines may have changed
                 renderScreen();
@@ -1165,13 +1252,15 @@
         if (!api.spellcheck || S.settings.spellCheck === false || !S.data.captions.length) return;
         const lang = ((S.data.transcript && S.data.transcript.language) || S.settings.language || '').slice(0, 2);
         if (!['es', 'en'].includes(lang)) return;
+        const checked = S.data.captions;
         let res;
         try {
             res = await call('spellcheck', S.data.captions.flatMap((c) => c.words.map((w) => w.text)), lang, S.settings.userWords || []);
         } catch (e) {
             return;
         }
-        if (!res) return;
+        // The answer goes by position: not for captions edited meanwhile, or another timeline's.
+        if (!res || S.data.captions !== checked) return;
         const out = Core.edit.applySpell(S.data.captions, res);
         if (!out.fixed && !out.unsure) return;
         S.data.captions = out.caps;
@@ -1290,8 +1379,13 @@
         if (words !== tr.words) S.data.transcript = Object.assign({}, tr, { words, fixed: true });
     }
 
+    // The phrase rules a captions list was grouped by, for the lists a preset regrouped: undoing
+    // brings its rules back too, so the next preset knows whether to regroup.
+    const groupedBy = new WeakMap();
+
     function applyCaptions(next, quiet) {
         S.data.captions = next;
+        if (groupedBy.has(next)) S.data.rules = groupedBy.get(next);
         syncTranscript();
         S.data.edited = true;
         if (S.sel >= next.length) S.sel = next.length - 1;
@@ -1316,7 +1410,7 @@
     let saveTimer = null;
     function saveDataSoon() {
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveData, 400);
+        saveTimer = setTimeout(saveDataNow, 400);
     }
 
     function selectCaption(i) {
@@ -1357,6 +1451,7 @@
     function wordChip(w, ci, wi) {
         const auto = S.editMode === 'emph' ? autoAccent(S.data.captions[ci], wi) : null;
         const e = w.emph || (auto ? { color: auto } : null);
+        if (S.editMode === 'count') return countChip(w, ci, wi);
         const style = e
             ? `color:${e.color};border-color:${e.color}99;background:${e.color}1f;font-weight:600;font-size:${Math.round(13 * (e.size || 1))}px;` +
               (e.font ? `font-family:'${e.font}',var(--sans);` : '')
@@ -1532,6 +1627,69 @@
                 checkbox('brushFigures', t('ed.figuresAuto'), !!b.figures, (v) => set({ figures: v }))));
     }
 
+    // Numbers: a click on one makes it count and opens its settings; the other words stay quiet.
+    function countChip(w, ci, wi) {
+        const n = Core.count.parse(w.text);
+        const on = n && countingWords(S.data.captions[ci])[wi];
+        const sel = S.countSel && S.countSel.ci === ci && S.countSel.wi === wi;
+        return h('button', {
+            type: 'button', class: 'word' + (n ? ' num' : ' dim') + (on ? ' counts' : '') + (sel ? ' sp-on' : ''), disabled: !n, 'aria-pressed': n ? String(!!on) : null,
+            onclick: () => {
+                S.countSel = { ci, wi };
+                if (on || w.count === false) renderScreen();
+                else commit(Core.edit.setCount(S.data.captions, ci, wi, { count: { from: 0 } }));
+            }
+        }, w.text);
+    }
+
+    // Edit → Numbers: the number picked (whether it counts, from, to, before and after), or how they
+    // all count. The text is the number's: changing To, Before or After rewrites the word.
+    function countPanel() {
+        const at = S.countSel;
+        const c = at && S.data.captions[at.ci];
+        const w = c && c.words[at.wi];
+        const n = w && Core.count.parse(w.text);
+        if (!n) return h('div', { class: 'brush' }, countOptions(look()));
+        const lang = S.settings.language;
+        const on = countingWords(c)[at.wi];
+        const show = (v, d) => Core.count.format(v, { lang, decimals: d, grouped: n.grouped || v >= 10000 });
+        const set = (patch) => commit(Core.edit.setCount(S.data.captions, at.ci, at.wi, patch));
+        const from = (w.count && w.count.from) || 0;
+        const field = (id, label, value, onchange, wide) => h('label', { class: 'num-field' + (wide ? ' wide' : '') }, h('span', { class: 'lbl' }, label),
+            h('input', { id, class: 'field', type: 'text', value, disabled: !on, onchange: (e) => onchange(e.target.value), onkeydown: (e) => {
+                if (e.key === 'Enter') e.target.blur();
+            } }));
+        const rewrite = (patch) => {
+            const x = Object.assign({ prefix: n.prefix, suffix: n.suffix, value: n.value, decimals: n.decimals, grouped: n.grouped }, patch);
+            // A space next to the number holds the word together (a no-break space).
+            const keep = (s) => s.replace(/ /g, '\u00a0');
+            set({ text: keep(x.prefix) + Core.count.format(x.value, { lang, decimals: Math.min(2, x.decimals), grouped: x.grouped }) + keep(x.suffix), count: w.count || { from } });
+        };
+        const number = (s, then) => {
+            const v = Core.count.parse(s.trim());
+            if (v && !v.prefix && !v.suffix) then(v);
+            else {
+                flash(t('num.notNumber', { text: s }), true);
+                renderScreen();
+            }
+        };
+        // Before and After hold no digits: they'd become part of the number.
+        const plain = (s) => s.replace(/\d/g, '').slice(0, 20);
+        return h('div', { class: 'brush' },
+            h('div', { class: 'num-head' },
+                checkbox('numOn', t('num.this', { text: w.text }), on, (v) => set({ count: v ? { from } : look().count.on ? false : null })),
+                h('button', { type: 'button', class: 'linklike', onclick: () => {
+                    S.countSel = null;
+                    renderScreen();
+                } }, t('num.back'))),
+            h('div', { class: 'num-fields' },
+                field('numPrefix', t('num.prefix'), n.prefix.replace(/\u00a0/g, ' '), (s) => rewrite({ prefix: plain(s) })),
+                field('numFrom', t('num.from'), show(from, String(from).includes('.') ? n.decimals : 0), (s) => number(s, (v) => set({ count: { from: v.value } })), true),
+                field('numTo', t('num.to'), show(n.value, n.decimals), (s) => number(s, (v) => rewrite({ value: v.value, decimals: v.decimals, grouped: v.grouped || (n.grouped && v.value >= 1000) })), true),
+                field('numSuffix', t('num.suffix'), n.suffix.replace(/\u00a0/g, ' '), (s) => rewrite({ suffix: plain(s) }))),
+            splitNote());
+    }
+
     // The closing call to action (edit.setCta): the editor's text as a last caption; again to change
     // it, empty to take it away.
     function ctaRow() {
@@ -1558,6 +1716,7 @@
         const mode = S.editMode;
         let panel;
         if (mode === 'emph') panel = brushPanel();
+        else if (mode === 'count') panel = countPanel();
         else if (mode === 'spell') {
             // Words fixed, split or joined change the counts: the phrase rules group them again.
             panel = h('div', { class: 'brush' },
@@ -1570,7 +1729,7 @@
             panel = ctaRow();
         }
         // How the mode works: on the heading's tip, not taking room above the list.
-        const how = { prune: t('ed.hintPrune'), spell: t('ed.hintSpell'), emph: t('ed.hintEmph'), break: t('ed.hintBreakMode') }[mode]
+        const how = { prune: t('ed.hintPrune'), spell: t('ed.hintSpell'), emph: t('ed.hintEmph'), count: t('num.hint'), break: t('ed.hintBreakMode') }[mode]
             || t('ed.hintGroup') + (S.settings.rules.lines === 2 || caps.some((c) => c.lineBreak != null) ? ' ' + t('ed.hintBreak') : '');
         // Everything above the captions stays put (every mode); only the caption list scrolls.
         const top = h('div', { class: 'ed-sticky' },
@@ -1578,7 +1737,7 @@
                 h('div', { class: 'tools' }, h('span', { id: 'edUpdate', class: 'slot' }, updateButton()),
                     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('ed.undo'), title: t('ed.undo'), disabled: !S.hist.past.length, onclick: undo }, icon('undo', 15)),
                     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('ed.redo'), title: t('ed.redo'), disabled: !S.hist.future.length, onclick: redo }, icon('redo', 15)))),
-            h('div', { class: 'pad', style: 'margin-bottom:10px' }, seg([['group', t('ed.group')], ['prune', t('ed.prune')], ['spell', t('ed.spell')], ['emph', t('ed.emph')], ['break', t('ed.breakMode')]], mode, (v) => {
+            h('div', { class: 'pad modes', style: 'margin-bottom:10px' }, seg([['group', t('ed.group')], ['prune', t('ed.prune')], ['spell', t('ed.spell')], ['emph', t('ed.emph')], ['count', t('num.tab')], ['break', t('ed.breakMode')]], mode, (v) => {
                 S.editMode = v;
                 renderScreen();
             }, t('ed.mode'))),
@@ -1800,6 +1959,8 @@
         tracking: { on: false, from: 88, speed: 12 },
         // The hook (edit.hookCaption): the first caption bigger, its key word in colour or another font.
         hook: { on: false, size: 1.35, color: '#FFD93B', font: '', fontStyle: '' },
+        // Numbers that count up (core/count.js): every one of them when on, else those set in Edit.
+        count: Object.assign({}, Core.count.DEFAULTS),
         // Whip (core/whip.js): its pattern, which way the words whip, how far and fast, motion
         // blur, the pattern's size and place, letter spacing, glow and underline.
         whip: Object.assign({}, Core.whip.DEFAULTS)
@@ -1981,6 +2142,20 @@
                 restoreLook(step);
                 return;
             }
+            // A preset that regrouped the captions: the look and the captions go back together (the look
+            // alone if the captions were changed since).
+            if (step.look) {
+                const swap = step.when === S.data.captions;
+                to.push(swap ? { look: lookSnapshot(), captions: S.data.captions, when: step.captions } : lookSnapshot());
+                if (swap) {
+                    S.data.captions = step.captions;
+                    if (groupedBy.has(step.captions)) S.data.rules = groupedBy.get(step.captions);
+                    S.pvIdx = null;
+                    saveData();
+                }
+                restoreLook(step.look);
+                return;
+            }
             if (step.when !== S.data.captions) continue;
             to.push({ captions: S.data.captions, when: step.captions });
             S.data.captions = step.captions;
@@ -2024,6 +2199,45 @@
         scheduleLive();
     }
 
+    // The preview's background: the stand-in person, or the frame at Resolve's playhead, taken with the
+    // camera beside the preview. One still per timeline, until the panel closes; never followed live.
+    // The image element itself is kept and moves into each new preview: a slider redraws that on
+    // every step, and a new element would decode the photo again each time.
+    const shots = new Map();
+    const backdrop = () => (shots.has(S.key)
+        ? shots.get(S.key)
+        : h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }));
+
+    async function takeShot(btn) {
+        const key = S.key;
+        btn.disabled = true;
+        try {
+            // Tracks with nothing but captions on them; one shared with other clips stays on.
+            const hide = (Array.isArray(S.tracks) ? S.tracks : []).filter((x) => !x.others).map((x) => ({ index: x.index, name: x.name }));
+            const res = await call('snapshot', hide);
+            const img = h('img', { class: 'pv-shot', src: res.url, alt: '' });
+            await img.decode().catch(() => {});
+            shots.set(key, img);
+            flash(res.captions ? t('de.shotCaptions') : null);
+        } catch (e) {
+            flash(e.message, true);
+        }
+        if (S.screen === 'deliver') renderScreen();
+    }
+
+    function shotTools() {
+        return h('div', { class: 'pv-shot-tools' },
+            h('button', { type: 'button', id: 'takeShot', class: 'icon-btn', disabled: !!S.busy || !S.connected, title: t('de.shot'), 'aria-label': t('de.shot'), onclick: (e) => takeShot(e.currentTarget) }, icon('camera', 16)),
+            shots.has(S.key) ? h('button', { type: 'button', id: 'dropShot', class: 'icon-btn', title: t('de.shotOff'), 'aria-label': t('de.shotOff'), onclick: () => {
+                shots.delete(S.key);
+                renderScreen();
+            } }, '×') : null);
+    }
+
+    // The app whose safe zones the mask shows, a panel preference like the mask itself.
+    const maskNet = () => Core.comp.maskNet(S.settings.maskNet);
+    const maskImage = () => h('img', { class: 'pv-guide', src: 'data:image/svg+xml,' + encodeURIComponent(Core.comp.maskSvg(maskNet())), alt: '' });
+
     // Resolve's viewer shows the guide too while Guide is ticked, from the first visit to Deliver
     // until the panel closes (9:16 timelines only). Before that, a guide left behind is taken off.
     // `announce` marks the user's own change: unticking then clears every timeline, not just this one.
@@ -2031,7 +2245,7 @@
         if (!api.guide || !S.connected || !timeline()) return;
         const want = S.guideArmed && !!look().guide;
         try {
-            const res = await call('guide', want, !!announce);
+            const res = await call('guide', want, !!announce, maskNet());
             if (announce && want && res.reason === 'aspect') flash(t('de.guideAspect'));
             else if (announce && want && res.reason === 'empty') flash(t('de.guideEmpty'));
         } catch (e) {
@@ -2072,6 +2286,44 @@
             lineCache.set(key, (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / 100 || 1.2);
         }
         return lineCache.get(key);
+    }
+
+    // How wide a font's digits and group marks are, in ems, and its widest digit (max): a number
+    // that counts draws them all that wide, as the comp does (comp.js slotRows).
+    const digitCache = new Map();
+    function digitsOf(family, style) {
+        const font = canvasFont({ family, style }, 100);
+        if (!digitCache.has(font)) {
+            const ctx = document.createElement('canvas').getContext('2d');
+            ctx.font = font;
+            const adv = {};
+            for (const ch of '0123456789.,') adv[ch] = ctx.measureText(ch).width / 100;
+            digitCache.set(font, { adv, max: Math.max(...[...'0123456789'].map((d) => adv[d])) });
+        }
+        return digitCache.get(font);
+    }
+
+    // A counter u of the way through (Core.count.slot), one character at a time: [{ ch, left, wide,
+    // hidden }], left and wide in ems. Hidden ones hold the place of what's still to come.
+    function slotCells(c, u, D) {
+        const s = Core.count.slot(c, u);
+        const at = new Set(s.cells.flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)));
+        const gaps = new Set(s.gaps);
+        return [...s.text].map((ch, i) => {
+            if (gaps.has(i)) return { ch: s.mark, hidden: true };
+            if (!at.has(i)) return { ch };
+            const held = ch === Core.count.BLANK;
+            const shown = held ? '0' : ch;
+            const spare = D.max - D.adv[shown];
+            return { ch: shown, hidden: held, left: spare / 2, wide: spare };
+        });
+    }
+
+    // The same in an element of a preview.
+    function drawCount(el, c, u, D) {
+        el.replaceChildren(...slotCells(c, u, D).map((x) => h('span', {
+            style: (x.wide ? `padding:0 ${(x.wide / 2).toFixed(4)}em;` : '') + (x.hidden ? 'visibility:hidden;' : '')
+        }, x.ch)));
     }
 
     // How a look paints a starter style's words and line, as comp.js draws them (tuned): shadow,
@@ -2201,6 +2453,8 @@
                 load = document.fonts.load(spec).catch(() => null).then(() => {
                     fontLoads.set(spec, true);
                     whipMeasures.clear();
+                    lineCache.clear();
+                    digitCache.clear();
                 });
                 fontLoads.set(spec, load);
             }
@@ -2217,21 +2471,26 @@
         const f = whipFont(w, L);
         const spacing = Core.whip.settings(L.whip).spacing;
         const font = canvasFont(f, 100);
-        const key = `${font}|${spacing}|${w.text}`;
+        // A number that counts is measured with its digits as wide as the widest: the comp makes them
+        // so (comp.js slotRows).
+        const text = w.count ? w.text.replace(/\d/g, '0') : w.text;
+        const D = w.count ? digitsOf(f.family, f.style) : null;
+        const more = D ? (D.max - D.adv[0]) * text.replace(/[^0]/g, '').length : 0;
+        const key = `${font}|${spacing}|${text}`;
         let m = whipMeasures.get(key);
         if (!m) {
             if (!whipCtx) whipCtx = document.createElement('canvas').getContext('2d');
             const g = whipCtx;
             g.font = font;
             if ('letterSpacing' in g) g.letterSpacing = `${spacing}px`; // % of an em, at 100 px
-            const r = g.measureText(w.text);
+            const r = g.measureText(text);
             const left = r.actualBoundingBoxLeft || 0;
             m = {
-                w1: Math.max(0.05, (left + (r.actualBoundingBoxRight || r.width)) / 100), l1: left / 100,
+                w1: Math.max(0.05, (left + (r.actualBoundingBoxRight || r.width)) / 100 + more), l1: left / 100,
                 asc1: r.actualBoundingBoxAscent / 100, desc1: r.actualBoundingBoxDescent / 100,
                 fasc1: (r.fontBoundingBoxAscent || r.actualBoundingBoxAscent * 1.25) / 100, fdesc1: (r.fontBoundingBoxDescent || 25) / 100
             };
-            if (!Object.values(m).every(isFinite)) m = Core.whip.estimate(w.text, f.family);
+            if (!Object.values(m).every(isFinite)) m = Core.whip.estimate(text, f.family);
             whipMeasures.set(key, m);
         }
         return m;
@@ -2244,10 +2503,18 @@
         const over = S.deliverMode === 'modify' && L.emphOn ? { color: L.emphColor, size: L.emphSize } : null;
         const out = [];
         (c ? c.words : []).forEach((w, index) => {
-            const text = Core.textfx.apply(w.text, L.caseMode, L.strip);
-            if (text) out.push({ text, emph: w.emph ? Object.assign({}, w.emph, over) : null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent, start: w.start, index });
+            const text = shownText(w, L);
+            if (text) out.push({ text, emph: w.emph ? Object.assign({}, w.emph, over) : null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent, count: !!w.count, start: w.start, index });
         });
         return out;
+    }
+
+    // A word as it's drawn: case and punctuation applied, and a number that counts written the
+    // panel's way (its final value).
+    function shownText(w, L) {
+        const text = Core.textfx.apply(w.text, L.caseMode, L.strip);
+        const c = text && w.count ? Core.count.resolve(text, w.count) : null;
+        return c ? c.text : text;
     }
 
     function whipLayout(words, index, L, W, H) {
@@ -2259,7 +2526,7 @@
     // Every caption Deliver, Modify, Test and Live send goes through here, so the hook (the first
     // caption) is applied here too, before Whip measures its words.
     function whipCaption(c, index) {
-        c = hooked(c, index);
+        c = counted(hooked(c, index));
         if (!isWhip()) return c;
         const L = look();
         return Object.assign({}, c, { whip: { index, metrics: whipWords(c, L).map((w) => whipMetrics(w, L)) } });
@@ -2292,6 +2559,16 @@
         g.textBaseline = 'alphabetic';
         g.textAlign = 'left';
         g.lineJoin = 'round';
+        // The word, or a counting number's characters each in its place.
+        const write = (stroke) => {
+            const put = (text, at) => (stroke ? g.strokeText(text, at, base) : g.fillText(text, at, base));
+            if (!p.cells) return put(p.text, x);
+            let at = x;
+            for (const c of p.cells) {
+                if (!c.hidden) put(c.ch, at + (c.left || 0) * px);
+                at += g.measureText(c.ch).width + (c.wide || 0) * px;
+            }
+        };
         // A box behind the word, over the font's line like Text+'s; it casts no shadow.
         if (L.box && !w.bar) {
             const bw = p.width / 2 + 0.15 * px;
@@ -2308,8 +2585,8 @@
             g.shadowColor = rgbaOf(w.glow, 0.9);
             g.shadowBlur = 0.3 * px * k;
             g.fillStyle = w.glow;
-            g.fillText(p.text, x, base);
-            g.fillText(p.text, x, base);
+            write();
+            write();
             g.restore();
         }
         // Canvas shadows ignore the transform, so their offsets and blur are in canvas pixels.
@@ -2323,9 +2600,9 @@
             g.fillStyle = g.strokeStyle = g.shadowColor;
             if (stroke) {
                 g.lineWidth = stroke;
-                g.strokeText(p.text, x, base);
+                write(true);
             }
-            g.fillText(p.text, x, base);
+            write();
             g.restore();
         }
         if (w.bar) {
@@ -2335,10 +2612,10 @@
         if (stroke) {
             g.lineWidth = stroke;
             g.strokeStyle = o.color;
-            g.strokeText(p.text, x, base);
+            write(true);
         }
         g.fillStyle = (p.emph && p.emph.color) || L.color || '#FFFFFF';
-        g.fillText(p.text, x, base);
+        write();
         return { c, ox: hw * k, oy: hh * k };
     }
 
@@ -2403,7 +2680,8 @@
                 const [x, y] = at(p.cx, p.cy);
                 const dx = Math.cos((p.in * Math.PI) / 180) * p.px * fit.s * dpr;
                 const dy = -Math.sin((p.in * Math.PI) / 180) * p.px * fit.s * dpr;
-                [0.07, 0.13, 0.22].forEach((alpha, j) => blit(g, sprites[i], x + dx * 0.16 * (3 - j), y + dy * 0.16 * (3 - j), p.tilt, alpha));
+                // A trail only where the look whips with motion blur; smooth slides (Stacked, Gala) have none.
+                if (Core.whip.settings(L.whip).shutter > 90) [0.05, 0.1, 0.18].forEach((alpha, j) => blit(g, sprites[i], x + dx * 0.16 * (3 - j), y + dy * 0.16 * (3 - j), p.tilt, alpha));
                 blit(g, sprites[i], x, y, p.tilt, 1);
             });
         };
@@ -2532,14 +2810,15 @@
     // is in while the pointer is over the preview. With reduced motion, that frame only.
     function whipPreview(W, H, fw, fh, portrait, L) {
         const i = S.pvIdx;
-        const c = hooked(S.data.captions[i], i);
+        const c = counted(hooked(S.data.captions[i], i));
         const clip = finalClips()[i] || { start: 0, end: 1 };
         const words = whipWords(c, L);
         const placed = whipLayout(words, i, L, W, H);
         const starts = words.map((w) => Math.max(0, w.start - clip.start));
         const len = Math.max(1, clip.end - clip.start);
         let keys = Core.whip.animate(placed, starts, len, L.whip, L.fade.on ? L.fade : null);
-        const rest = Core.whip.restFrame(starts, len, L.whip);
+        const runs = c ? Core.comp.countRuns(c, clip, compLook()) : [];
+        const rest = Math.max(Core.whip.restFrame(starts, len, L.whip), ...runs.map((r) => r.f1));
         const shutter = Core.whip.settings(L.whip).shutter / 360;
         const still = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
         const rate = fps();
@@ -2552,7 +2831,19 @@
         const canvas = h('canvas', { class: 'pv-canvas', width: String(Math.round(fw * dpr)), height: String(Math.round(fh * dpr)), role: 'img', 'aria-label': t('whip.dragHint') });
         const ctx = canvas.getContext('2d');
         const sprites = [];
-        const sprite = (k) => sprites[k] || (sprites[k] = whipSprite(placed[k], L, W, K));
+        const counting = new Map(); // the sprites of each text a number shows
+        const sprite = (k, f) => {
+            const r = f == null ? null : runs.find((x) => x.i === k);
+            if (!r) return sprites[k] || (sprites[k] = whipSprite(placed[k], L, W, K));
+            const u = (Math.floor(f) - r.f0) / (r.f1 - r.f0);
+            const key = `${k} ${Core.count.run(r.c, u)}`;
+            if (!counting.has(key)) {
+                const p = placed[k];
+                const face = whipFont(p, L);
+                counting.set(key, whipSprite(Object.assign({}, p, { cells: slotCells(r.c, u, digitsOf(face.family, face.style)) }), L, W, K));
+            }
+            return counting.get(key);
+        };
         let layer = null;
         const draw = (f) => {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -2563,7 +2854,7 @@
                 const now = Core.whip.wordAt(p, f, keys[k]);
                 if (!now) return;
                 if (!shutter || !now.moving) {
-                    blit(ctx, sprite(k), now.x * K, now.y * K, p.tilt, now.opacity);
+                    blit(ctx, sprite(k, f), now.x * K, now.y * K, p.tilt, now.opacity);
                     return;
                 }
                 if (!acc) {
@@ -2582,7 +2873,7 @@
                 // Box-filter motion blur: the average of the word's places while the shutter is open.
                 for (let j = 0; j < BLUR_SAMPLES; j++) {
                     const q = Core.whip.wordAt(p, f + (j / (BLUR_SAMPLES - 1) - 0.5) * shutter, keys[k]);
-                    if (q) blit(acc, sprite(k), q.x * K, q.y * K, p.tilt, q.opacity / BLUR_SAMPLES);
+                    if (q) blit(acc, sprite(k, f), q.x * K, q.y * K, p.tilt, q.opacity / BLUR_SAMPLES);
                 }
             });
             if (acc) {
@@ -2862,11 +3153,11 @@
         };
         requestAnimationFrame(tick);
 
-        const guide = portrait && L.guide ? h('img', { class: 'pv-guide', src: 'assets/guide-9x16.svg', alt: '' }) : null;
+        const guide = portrait && L.guide ? maskImage() : null;
         // How to handle the words: the preview's own tooltip, when the pointer rests on it.
         const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px`, title: words.length ? t('whip.dragHint') : null },
-            h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }), guide, canvas);
-        const wrap = h('div', { class: 'pv-wrap' }, frame, aimPanel());
+            backdrop(), guide, canvas);
+        const wrap = h('div', { class: 'pv-wrap' }, frame, shotTools(), aimPanel());
         // Measured in a fallback font until its own arrives: then laid out again.
         const wait = fontsPending(words.map((w) => canvasFont(whipFont(w, L), 100)));
         if (wait) {
@@ -2936,7 +3227,7 @@
         if (!tl || !S.data.captions[S.pvIdx]) return;
         const before = S.data.captions;
         try {
-            const got = (await call('whipPositions', { ids: deliveredIds() })) || {};
+            const got = (await call('whipPositions', { ids: deliveredIds(), timelineId: timelineId() })) || {};
             if (S.data.captions !== before) return; // the captions changed meanwhile
             const delivered = Number.isInteger(got.index);
             if (delivered && (got.count !== before.length || got.index < 0)) {
@@ -3022,13 +3313,26 @@
         flash(t('whip.resetDone'));
     }
 
+    // Counts in an element of a preview, once, in real time; a newer run on it takes over.
+    function playCount(el, c, ms, D) {
+        const token = (el.countRun = {});
+        const t0 = performance.now();
+        const step = () => {
+            if (el.countRun !== token) return;
+            const u = Math.min(1, (performance.now() - t0) / Math.max(1, ms));
+            drawCount(el, c, u, D);
+            if (u < 1 && (el.isConnected || performance.now() - t0 < 400)) requestAnimationFrame(step);
+        };
+        step();
+    }
+
     // The preview: the caption as it will sit in the frame, cycling through its words.
     function previewFrame() {
         const tl = timeline();
         const W = tl ? tl.width : 1920;
         const H = tl ? tl.height : 1080;
         const portrait = H > W;
-        const fw = portrait ? 210 : 380;
+        const fw = portrait ? 176 : 340;
         const fh = Math.round((fw * H) / W);
         const L = look();
         const ref = styleRef();
@@ -3044,11 +3348,11 @@
         // Sized like Text+: by the font's line height, so fonts with tall metrics come out smaller.
         const baseLine = own ? lineOf(L.font, ownStyle) : lineOf('Montserrat', 'ExtraBold');
         const capPx = (Core.fonts.LINE_PER_SIZE * (L.size / 1000) * fw) / baseLine;
-        const c = hooked(S.data.captions[S.pvIdx], S.pvIdx);
+        const c = counted(hooked(S.data.captions[S.pvIdx], S.pvIdx));
         const words = [];
         let lineBreak = null;
         (c ? c.words : []).forEach((w, i) => {
-            const text = Core.textfx.apply(w.text, L.caseMode, L.strip);
+            const text = shownText(w, L);
             if (!text) return;
             if (c.lineBreak != null && i >= c.lineBreak && lineBreak == null && words.length) lineBreak = words.length;
             words.push({ text, emph: w.emph });
@@ -3067,14 +3371,37 @@
             }
             sp.style.cssText = shade(css, k === active) + 'margin:0 .12em;';
         });
+        // Numbers count as their word is spoken; the word waits for its number to be read.
+        const STEP = 550;
+        const clip = c ? finalClips()[S.pvIdx] : null;
+        const runs = clip && st ? Core.comp.countRuns(c, clip, compLook()) : [];
+        const runMs = (r) => ((r.f1 - r.f0) / fps()) * 1000;
+        const steps = spans.map((sp, k) => {
+            const r = runs.find((x) => x.i === k);
+            return r ? Math.max(1, Math.ceil((runMs(r) + (k === spans.length - 1 ? 900 : 300)) / STEP)) : 1;
+        });
+        const digitsFor = (k) => {
+            const e = words[k].emph;
+            if (e && e.font) return digitsOf(e.font, e.fontStyle || fontStyleFor(e.font));
+            return own ? digitsOf(L.font, ownStyle) : digitsOf('Montserrat', 'ExtraBold');
+        };
         let active = 0;
-        paint(active);
+        let left = 0;
+        const enter = () => {
+            left = steps[active];
+            if (active === 0) for (const r of runs) drawCount(spans[r.i], r.c, 0, digitsFor(r.i));
+            paint(active);
+            const r = runs.find((x) => x.i === active);
+            if (r) playCount(spans[r.i], r.c, runMs(r), digitsFor(r.i));
+        };
+        if (spans.length) enter();
         let timer = null;
-        if (spans.length > 1) {
+        if (spans.length > 1 || runs.length) {
             timer = setInterval(() => {
+                if (--left > 0) return;
                 active = (active + 1) % spans.length;
-                paint(active);
-            }, 550);
+                enter();
+            }, STEP);
             pvTimers.push(timer);
         }
         const content = [];
@@ -3082,20 +3409,19 @@
             if (k === lineBreak) content.push(h('br'));
             content.push(sp);
         });
-        const lineCss = paintLook.line;
         const cap = h('div', {
             class: 'pv-cap',
             style: `left:${L.x}%;top:${L.y}%;font-size:${capPx.toFixed(1)}px;`
-        }, h('span', { style: lineCss }, content));
-        if (st) motionPreview(cap.firstChild, L, Math.max(1200, spans.length * 550));
-        const guide = portrait && L.guide ? h('img', { class: 'pv-guide', src: 'assets/guide-9x16.svg', alt: '' }) : null;
+        }, h('span', { style: paintLook.line }, content));
+        if (st) motionPreview(cap.firstChild, L, Math.max(1200, steps.reduce((a, n) => a + n * STEP, 0)));
+        const guide = portrait && L.guide ? maskImage() : null;
         const warn = h('div', { class: 'pv-warn', role: 'alert', hidden: true }, t('de.overflow'));
         // Notes about what the preview shows: its tooltip. Emphasized words keep their own colour,
         // so a caption made only of them won't change; a template is approximated.
         const allEmph = words.length && words.every((w) => w.emph);
         const about = [styleRef().source === 'bin' ? t('de.binPreview') : null, L.color && !bin && allEmph ? t('de.emphKeepsColor') : null].filter(Boolean).join('\n');
         const frame = h('div', { class: 'pv-frame', style: `width:${fw}px;height:${fh}px`, title: about || null },
-            h('img', { class: 'pv-figure', src: 'assets/silhouette.svg', alt: '' }), guide, cap, warn);
+            backdrop(), guide, cap, warn);
         // Once laid out, flag a caption that runs past the frame edges.
         setTimeout(() => {
             if (!frame.isConnected || kept) return;
@@ -3105,7 +3431,7 @@
             warn.hidden = !over;
             frame.classList.toggle('over', over);
         }, 30);
-        const wrap = h('div', { class: 'pv-wrap' }, frame);
+        const wrap = h('div', { class: 'pv-wrap' }, frame, shotTools());
         wrap.pvTimer = timer;
         return wrap;
     }
@@ -3121,6 +3447,20 @@
                 renderScreen();
                 loadTracks();
             } }, t('de.tracksRetry')));
+    }
+
+    // Whose safe zones the mask shows.
+    function maskPick() {
+        const nets = (ads) => Object.keys(Core.comp.MASK_NETS).filter((k) => /Ads$/.test(k) === ads).map((k) => [k, t('net.' + k)]);
+        const el = select('maskNet', [{ group: t('net.posts'), options: nets(false) }, { group: t('net.ads'), options: nets(true) }], maskNet(), (v) => {
+            S.settings.maskNet = v;
+            saveSettings();
+            renderScreen();
+            syncGuide(true);
+        });
+        el.title = t('net.' + maskNet() + 'Hint');
+        el.setAttribute('aria-label', t('de.guideNet'));
+        return el;
     }
 
     // Deliver's two modes: New captions ('create') and Modify existing ('modify').
@@ -3155,25 +3495,33 @@
     // A Deliver section heading with a reset button that puts just that section's settings back
     // to DEFAULT_LOOK (one undo step); greyed out while they already are. sub: { key, keys } puts
     // back some keys inside one nested setting too (Whip's, split between Look and Whip).
-    const LOOK_KEYS = ['keepTemplate', 'font', 'fontStyle', 'color', 'size', 'x', 'y', 'caseMode', 'strip'];
+    const LOOK_KEYS = ['keepTemplate', 'font', 'fontStyle', 'color', 'accent', 'size', 'x', 'y', 'caseMode', 'strip'];
     function resetSection(title, keys, sub) {
         const L = look();
-        const defaults = Object.fromEntries(keys.map((k) => [k, k in DEFAULT_LOOK ? JSON.parse(JSON.stringify(DEFAULT_LOOK[k])) : '']));
-        let same = keys.every((k) => JSON.stringify(L[k] == null ? '' : L[k]) === JSON.stringify(defaults[k]));
+        // Back to the preset chosen, or to the plain look without one.
+        const cur = currentPreset();
+        const from = cur && cur.look ? JSON.parse(JSON.stringify(cur.look)) : {};
+        const base = Object.assign({}, DEFAULT_LOOK, from, from.whip ? { whip: Object.assign({}, Core.whip.DEFAULTS, from.whip) } : null);
+        const defaults = Object.fromEntries(keys.map((k) => [k, k in base ? JSON.parse(JSON.stringify(base[k])) : '']));
         if (sub) {
-            const D = DEFAULT_LOOK[sub.key];
-            same = same && sub.keys.every((k) => L[sub.key][k] === D[k]);
+            const D = base[sub.key];
             defaults[sub.key] = Object.assign({}, L[sub.key], Object.fromEntries(sub.keys.map((k) => [k, D[k]])));
         }
         return h('div', { class: 'section-row' }, section(title),
             // A reset arrow like the one on Resolve's Inspector sections.
-            h('button', { type: 'button', class: 'icon-btn reset', disabled: same, title: t('de.resetTitle', { section: title }), 'aria-label': t('de.resetTitle', { section: title }), onclick: () => setLook(defaults) }, icon('reset', 16)));
+            h('button', { type: 'button', class: 'icon-btn reset', title: t('de.resetTitle', { section: title }), 'aria-label': t('de.resetTitle', { section: title }), onclick: () => setLook(defaults) }, icon('reset', 16)));
     }
 
-    function lookControls() {
+    // The look in two steps (2026-12-25; it was up to 18 sliders at once): what most videos change
+    // first, everything else under Advanced, open or closed as it was left. more: the screen's own
+    // advanced settings.
+    function lookControls(more) {
         const L = look();
         const ref = styleRef();
-        const saved = presetList();
+        const cur = currentPreset();
+        const pack = ref.source === 'pack';
+        const accent = pack && !['plain', 'typewriter', 'whip'].includes(ref.id);
+        const open = !!S.settings.advanced;
         // What a bin template takes from here: text, emphasis, shadow, and size/position unless kept.
         const bin = ref.source === 'bin';
         const kept = bin && L.keepTemplate;
@@ -3183,12 +3531,15 @@
         return [
             whip ? resetSection(t('de.look'), LOOK_KEYS.filter((k) => !['size', 'x', 'y'].includes(k)), { key: 'whip', keys: ['scale', 'x', 'y'] })
                 : resetSection(t('de.look'), LOOK_KEYS),
-            h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'lkPreset' }, t('de.preset')),
-                select('lkPreset', [['', t('de.presetPick')]]
-                    .concat(saved.length ? [{ group: t('se.yourPresets'), options: saved.map((p, i) => [`u${i}`, p.name]) }] : [])
-                    .concat([{ group: t('se.builtins'), options: Core.builtins.BUILTINS.map((p, i) => [`b${i}`, presetName(p)]) }]), '', (v) => {
-                    if (v) applyPreset(v[0] === 'b' ? Core.builtins.BUILTINS[Number(v.slice(1))] : saved[Number(v.slice(1))]);
-                })),
+            h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.preset')),
+                h('div', { class: 'preset-row' }, h('strong', { title: currentStyleName() }, cur ? presetName(cur) : '—'),
+                    h('button', { type: 'button', class: 'btn small', onclick: () => go('style') }, t('de.presetChange')),
+                    h('button', { type: 'button', class: 'btn small', 'aria-expanded': String(!!S.savingPreset), title: t('se.presetsHint'), onclick: () => {
+                        S.savingPreset = !S.savingPreset;
+                        S.presetName = null;
+                        renderScreen();
+                    } }, t('de.presetSave')))),
+            S.savingPreset ? savePresetRow() : null,
             bin ? checkbox('keepTpl', t('de.keepTemplate'), L.keepTemplate, (v) => setLook({ keepTemplate: v }), tip(t(kept ? 'de.fromTemplateKept' : 'de.fromTemplate'))) : null,
             bin ? null : h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'lkFont' }, t('ed.font')),
                 select('lkFont', fontChoices(L.font, t('de.styleDefault')), L.font, (v) => setLook({ font: v, fontStyle: '' }))),
@@ -3196,19 +3547,34 @@
                 ? h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'lkFontStyle' }, t('de.fontStyle')),
                     select('lkFontStyle', stylesOf(L.font).map((s) => [s, s]), fontStyleFor(L.font, L.fontStyle), (v) => setLook({ fontStyle: v })))
                 : null,
+            splitNote(),
             bin ? null : h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.textColor')),
                 colorSwatches(TEXT_COLORS, L.color, (col) => setLook({ color: col }), t('de.textColor'), true)),
+            accent ? h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.accent')),
+                colorSwatches(ACCENT_COLORS, L.accent, (col) => setLook({ accent: col }), t('de.accent'), true)) : null,
+            whip ? patternRow(L) : null,
             kept ? null : whip ? [
                 slider('lkSize', t('ed.size'), 30, 200, 1, L.whip.scale, whipLive('scale'), saveSettings),
-                slider('lkX', t('de.posX'), 0, 100, 1, L.whip.x, whipLive('x'), saveSettings),
                 slider('lkY', t('de.posY'), 0, 100, 1, L.whip.y, whipLive('y'), saveSettings)
             ] : [
                 slider('lkSize', t('ed.size'), 30, 200, 1, L.size, (v) => livePreview({ size: v }), saveSettings),
-                slider('lkX', t('de.posX'), 0, 100, 1, L.x, (v) => livePreview({ x: v }), saveSettings),
                 slider('lkY', t('de.posY'), 0, 100, 1, L.y, (v) => livePreview({ y: v }), saveSettings)
             ],
             h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.case')),
                 seg([['as', t('de.caseAs')], ['upper', t('de.caseUpper')], ['lower', t('de.caseLower')]], L.caseMode, (v) => setLook({ caseMode: v }), t('de.case'))),
+            h('div', { class: 'pad', style: 'margin-top:12px' }, h('button', {
+                type: 'button', class: 'btn block more', 'aria-expanded': String(open), onclick: () => {
+                    S.settings.advanced = !open;
+                    saveSettings();
+                    renderScreen();
+                }
+            }, t(open ? 'de.lessSettings' : 'de.moreSettings'))),
+            open ? [
+            // How it moves: the base style under the preset (Modify existing picks it above).
+            pack && S.deliverMode !== 'modify' ? h('div', { class: 'row', style: 'margin-top:10px' }, h('label', { class: 'lbl', for: 'lkAnim' }, t('de.anim')),
+                select('lkAnim', window.STARTER_STYLES.map((s) => [s.id, animName(s.id)]), ref.id, setAnimation)) : null,
+            kept ? null : whip ? slider('lkX', t('de.posX'), 0, 100, 1, L.whip.x, whipLive('x'), saveSettings)
+                : slider('lkX', t('de.posX'), 0, 100, 1, L.x, (v) => livePreview({ x: v }), saveSettings),
             h('div', { class: 'row top-align' }, h('span', { class: 'lbl', style: 'padding-top:6px' }, t('de.strip')),
                 h('div', { class: 'chips', role: 'group', 'aria-label': t('de.strip') }, stripChips(L))),
             styleSettings(L, ref),
@@ -3223,7 +3589,31 @@
                 slider('shSoftness', t('de.softness'), 0, 40, 1, L.shadow.softness, (v) => livePreview({ shadow: Object.assign(L.shadow, { softness: v }) }), saveSettings)
             ] : null,
             motionSettings(L, ref),
-            hookSettings(L)
+            hookSettings(L),
+            countSettings(L, ref),
+            more || null
+            ] : null
+        ];
+    }
+
+    // Another movement under the same look: the preset stays the one chosen.
+    function setAnimation(id) {
+        markLook();
+        S.settings.style = { source: 'pack', id };
+        saveSettings();
+        renderScreen();
+        renderFooter();
+    }
+
+    // Whip's pattern, and a word on it when the captions hold more words than it takes.
+    function patternRow(L) {
+        const w = L.whip;
+        const pattern = Core.whip.PATTERNS[w.pattern] || Core.whip.PATTERNS[Core.whip.DEFAULTS.pattern];
+        const r = S.settings.rules;
+        return [
+            h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'whPattern' }, t('whip.pattern')),
+                select('whPattern', Core.whip.PATTERN_IDS.map((id) => [id, t('whip.' + id)]), w.pattern, (v) => setLook({ whip: Object.assign({}, look().whip, { pattern: v }) }))),
+            r.maxWords * (r.lines || 1) > pattern.maxWords ? h('p', { class: 'hint', style: 'margin:2px 14px 6px' }, t('whip.patternHint', { n: pattern.maxWords })) : null
         ];
     }
 
@@ -3250,6 +3640,74 @@
         const k = look().hook;
         if (index !== 0 || !k || !k.on || !c) return c;
         return Core.edit.hookCaption(c, Object.assign({}, k, { size: Math.min(k.size, hookRoom(c)) }));
+    }
+
+    // The caption with its counters as the comp and the preview take them: every amount with
+    // "Animate every number" on, and those set one by one in Edit. A bin template has none.
+    function counted(c) {
+        if (!c) return c;
+        const k = look().count;
+        const pack = styleRef().source === 'pack';
+        if (!c.words.some((w) => w.count != null) && !(pack && k.on)) return c;
+        const flags = countingWords(c);
+        return Object.assign({}, c, { words: c.words.map((w, i) => {
+            const next = Object.assign({}, w);
+            delete next.count;
+            if (pack && flags[i]) next.count = { from: (w.count && w.count.from) || 0, lang: S.settings.language, secs: k.secs, easeIn: k.easeIn, easeOut: k.easeOut, zeros: k.zeros };
+            return next;
+        }) });
+    }
+
+    // Which words of a caption count: false on a word turns it off, settings of its own turn it on.
+    function countingWords(c) {
+        const auto = look().count.on ? Core.edit.countFlags(c.words) : [];
+        return c.words.map((w, i) => (w.count === false ? false : w.count ? !!Core.count.parse(w.text) : !!auto[i]));
+    }
+
+    const ownCounters = () => S.data.captions.some((c) => c.words.some((w) => w.count));
+    const hasCounters = () => look().count.on || ownCounters();
+
+    // A font without a no-break space breaks a growing number's box or underline in two
+    // (comp.splitFaces), which the preview can't show: a warning, with the way out. main reads each
+    // font once: 'family|style' → true without it, false with it, null while asking.
+    const noBlank = new Map();
+    function splitNote() {
+        if (look().count.zeros || styleRef().source !== 'pack' || !api.fontsNoBlank || !hasCounters()) return null;
+        const faces = Core.comp.splitFaces(S.data.captions.map((c, i) => counted(hooked(c, i))), compLook());
+        const ask = faces.filter((f) => !noBlank.has(f.join('|')));
+        if (ask.length) {
+            ask.forEach((f) => noBlank.set(f.join('|'), null));
+            call('fontsNoBlank', ask).then((list) => {
+                const without = new Set(list.map((f) => f.join('|')));
+                ask.forEach((f) => noBlank.set(f.join('|'), without.has(f.join('|'))));
+                if (without.size) renderScreen();
+            }, () => {});
+        }
+        const bad = [...new Set(faces.filter((f) => noBlank.get(f.join('|'))).map(([family]) => family))];
+        if (!bad.length) return null;
+        return note([t('num.split', { fonts: window.i18n.list(bad) }), ' ',
+            h('button', { type: 'button', class: 'linklike', onclick: () => setLook({ count: Object.assign({}, look().count, { zeros: true }) }) }, t('num.splitFix'))], 'err');
+    }
+
+    // How the numbers count, in Deliver and in Edit's Numbers.
+    function countOptions(L) {
+        const k = L.count;
+        const set = (patch) => setLook({ count: Object.assign({}, k, patch) });
+        const from = (zeros) => Core.count.run(Core.count.resolve('185000', { lang: S.settings.language, zeros }), 0);
+        return [
+            checkbox('countOn', t('num.all'), k.on, (v) => set({ on: v }), tip(t('num.allHint'))),
+            hasCounters() ? [
+                slider('countSecs', t('num.secs'), 0.2, 3, 0.1, k.secs, (v) => livePreview({ count: Object.assign(k, { secs: v }) }), saveSettings),
+                checkbox('countIn', t('num.easeIn'), k.easeIn, (v) => set({ easeIn: v })),
+                checkbox('countOut', t('num.easeOut'), k.easeOut, (v) => set({ easeOut: v })),
+                checkbox('countZeros', t('num.zeros', { zeros: from(true) }), k.zeros, (v) => set({ zeros: v }), tip(t('num.zerosHint', { zeros: from(true) }))),
+                splitNote()
+            ] : null
+        ];
+    }
+
+    function countSettings(L, ref) {
+        return ref.source === 'pack' ? [resetSection(t('num.title'), ['count']), countOptions(L)] : null;
     }
 
     // How much the hook may grow the caption and still fit 86 % of the frame (the room the built-ins
@@ -3304,16 +3762,13 @@
     function styleSettings(L, ref) {
         if (ref.source !== 'pack') return null;
         const id = ref.id;
-        const accent = !['plain', 'typewriter', 'whip'].includes(id);
         const boxOn = id === 'plain' || id === 'whip';
         const box = id === 'ribbon' || boxOn;
         const o = L.outline;
         const setBox = (patch) => setLook({ box: Object.assign({ color: id === 'ribbon' ? '#111111' : '#000000', opacity: 100 }, L.box || {}, patch) });
         return [
             id === 'whip' ? whipSettings(L) : null,
-            resetSection(t('de.styleSettings'), ['accent', 'box', 'pop', 'dim', 'outline']),
-            accent ? h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('de.accent')),
-                colorSwatches(ACCENT_COLORS, L.accent, (col) => setLook({ accent: col }), t('de.accent'), true)) : null,
+            resetSection(t('de.styleSettings'), ['box', 'pop', 'dim', 'outline']),
             id === 'pop' ? checkbox('popOn', t('de.popOn'), L.pop !== false, (v) => setLook({ pop: v })) : null,
             id === 'spotlight' ? slider('lkDim', t('de.dim'), 0, 100, 1, L.dim, (v) => livePreview({ dim: v }), saveSettings) : null,
             boxOn ? checkbox('boxOn', t('de.boxOn'), !!L.box, (v) => setLook({ box: v ? { color: '#000000', opacity: 62 } : null })) : null,
@@ -3377,16 +3832,11 @@
         const w = L.whip;
         const set = (patch) => setLook({ whip: Object.assign({}, look().whip, patch) });
         const live = (key) => (v) => livePreview({ whip: Object.assign({}, look().whip, { [key]: v }) });
-        const pattern = Core.whip.PATTERNS[w.pattern] || Core.whip.PATTERNS[Core.whip.DEFAULTS.pattern];
-        const r = S.settings.rules;
         const moved = S.data.captions.some((c) => c.words.some((x) => x.at || x.scale || x.dir));
         // [value, icon, name, what it does]: the name and what it does show on hover.
         const mode = ([v, icon, name, what]) => [v, whipIcon(icon, name), false, `${name}: ${what}`];
         return [
             resetSection(t('whip.title'), [], { key: 'whip', keys: WHIP_KEYS }),
-            h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'whPattern' }, t('whip.pattern')),
-                select('whPattern', Core.whip.PATTERN_IDS.map((id) => [id, t('whip.' + id)]), w.pattern, (v) => set({ pattern: v }))),
-            r.maxWords * (r.lines || 1) > pattern.maxWords ? h('p', { class: 'hint', style: 'margin:2px 14px 6px' }, t('whip.patternHint', { n: pattern.maxWords })) : null,
             h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('whip.in')),
                 seg([['pattern', 'inPattern', t('whip.byPattern'), t('whip.byPatternTitle')], ['fixed', 'inFixed', t('whip.fixed'), t('whip.fixedTitle')]].map(mode),
                     w.inMode, (v) => set({ inMode: v }), t('whip.in'))),
@@ -3489,12 +3939,14 @@
             // The preview section stays at the top while the settings scroll underneath it.
             h('div', { class: 'pv-sticky' }, h('div', { class: 'pv-tools' },
                 portrait
-                    ? h('label', { class: 'pv-zone-pick', title: t('de.guideTitle') },
-                        h('input', { type: 'checkbox', checked: !!L.guide, onchange: (e) => {
-                            if (!e.target.checked) S.renderWarn = false;
-                            setLook({ guide: e.target.checked }, true);
-                            syncGuide(true);
-                        } }), t('de.guide'))
+                    ? h('div', { class: 'pv-zone-pick' },
+                        h('label', { title: t('de.guideTitle') },
+                            h('input', { type: 'checkbox', checked: !!L.guide, onchange: (e) => {
+                                if (!e.target.checked) S.renderWarn = false;
+                                setLook({ guide: e.target.checked }, true);
+                                syncGuide(true);
+                            } }), t(L.guide ? 'de.guideShort' : 'de.guide')),
+                        L.guide ? maskPick() : null)
                     : h('span'),
                 h('div', { class: 'stepper' },
                     h('button', { type: 'button', class: 'icon-btn', 'aria-label': t('de.prev'), onclick: () => { S.pvIdx = Math.max(0, S.pvIdx - 1); renderScreen(); } }, '‹'),
@@ -3506,16 +3958,17 @@
             // Words moved here (or taken from Resolve), or other Edit changes: only those captions.
             h('div', { id: 'edUpdate', class: 'pad', style: 'margin-top:8px' }, updateButton(true)),
             // Test and Live belong with the preview: what you see here, in Resolve's viewer.
-            modify ? null : h('div', { class: 'pad', style: 'margin-top:8px' },
-                h('button', { type: 'button', class: 'btn block', disabled: !!S.busy, onclick: testCaption, title: t('de.testTitle') }, t('de.test'))),
-            modify ? null : h('div', { title: t('de.liveTitle') }, checkbox('liveView', t('de.live'), !!S.live, (v) => toggleLive(v))))
+            modify ? null : h('div', { class: 'pv-try' },
+                h('button', { type: 'button', class: 'btn small', disabled: !!S.busy, onclick: testCaption, title: t('de.testTitle') }, t('de.test')),
+                h('div', { title: t('de.liveTitle') }, checkbox('liveView', t('de.live'), !!S.live, (v) => toggleLive(v))))),
+            proNote()
         ];
 
         if (modify) {
             if (!S.bin && !S.binLoading && S.connected) setTimeout(scanBin, 0);
             const here = captionsHere();
             if (here && !here.n) return h('div', null, head, note(t('de.noneToModify')));
-            const styles = window.STARTER_STYLES.map((s) => [`pack:${s.id}`, s.name])
+            const styles = window.STARTER_STYLES.map((s) => [`pack:${s.id}`, animName(s.id)])
                 .concat(binTemplates().map((b) => [`bin:${b.id}`, `${b.name} (${t('style.binShort')})`]));
             const ref = styleRef();
             return h('div', null, head,
@@ -3545,11 +3998,11 @@
 
         scheduleLive();
         return h('div', null, head,
-            section(t('de.placement')),
             lastDeliveryRow(),
+            lookControls([
+            section(t('de.placement')),
             h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'track' }, t('de.track')),
                 trackSlot(() => select('track', trackOptions(), deliverTrack(), (v) => setDeliverTrack(v === 'new' ? 'new' : Number(v))))),
-            lookControls(),
             resetSection(t('de.timing'), ['fillGaps', 'maxGap', 'minFrames']),
             checkbox('fillGaps', t('de.fillGaps'), L.fillGaps, (v) => setLook({ fillGaps: v }), [
                 h('input', { type: 'number', class: 'field small', min: '0', max: '120', value: String(L.maxGap), 'aria-label': t('de.fillGapsFrames'), onchange: (e) => setLook({ maxGap: Math.max(0, Number(e.target.value) || 0) }) }),
@@ -3559,7 +4012,8 @@
                 h('span', null, t('de.frames'))),
             resetSection(t('de.finish'), ['clipColor']),
             h('div', { class: 'row' }, h('label', { class: 'lbl', for: 'clipColor' }, t('de.clipColor')),
-                select('clipColor', CLIP_COLORS.map((c) => [c, c ? t('color.' + c) : t('de.noColor')]), L.clipColor, (v) => setLook({ clipColor: v }))));
+                select('clipColor', CLIP_COLORS.map((c) => [c, c ? t('color.' + c) : t('de.noColor')]), L.clipColor, (v) => setLook({ clipColor: v })))
+            ]));
     }
 
     function startProgress(total) {
@@ -3575,6 +4029,22 @@
         S.progress = null;
         renderScreen();
         renderFooter();
+    }
+
+    // Captions to send, and nothing else under way: the button clicked may be the last timeline's,
+    // still on screen while this one's data loads.
+    const ready = () => !S.busy && !S.loadingData && S.data.captions.length > 0;
+
+    // Captions Resolve placed again before it stopped or failed (resolve.js job): new clips in the
+    // place of those we knew, which Update and Undo find by id.
+    function followSwaps(swapped) {
+        if (!Array.isArray(swapped) || !swapped.length) return;
+        const to = new Map(swapped);
+        const follow = (ids) => ids.map((id) => to.get(id) || id);
+        const d = S.data.delivered;
+        if (d && Array.isArray(d.ids)) d.ids = follow(d.ids);
+        if (Array.isArray(S.data.testIds)) S.data.testIds = follow(S.data.testIds);
+        saveData();
     }
 
     // Warns once about caption fonts this computer doesn't have; a second click goes ahead.
@@ -3609,16 +4079,18 @@
     }
 
     async function deliverNow() {
-        if (!(await fontsOk())) return;
+        if (!ready() || !(await fontsOk()) || !ready()) return;
         const L = look();
         const clips = finalClips();
         startProgress(clips.length);
         try {
             const res = await call('deliver', {
-                captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: S.settings.style, track: deliverTrack(), clipColor: L.clipColor || null
+                captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: S.settings.style, track: deliverTrack(), clipColor: L.clipColor || null, ids: deliveredIds(), timelineId: timelineId()
             });
-            if (res.cancelled) flash(t('de.cancelled'));
-            else {
+            if (res.cancelled) {
+                followSwaps(res.swapped);
+                flash(t('de.cancelled'));
+            } else {
                 renumber(res);
                 if (Array.isArray(res.testIds)) S.data.testIds = res.testIds;
                 S.data.track = res.track;
@@ -3633,9 +4105,11 @@
                 S.undoAsk = false;
                 saveData();
                 noteRenderCache(res);
-                flash(t('de.done', { n: res.placed, track: res.track }) + inspectorNote());
+                if (res.left) flash(t('de.leftOver', { n: res.left }), true);
+                else flash(t('de.done', { n: res.placed, track: res.track }) + inspectorNote());
             }
         } catch (e) {
+            followSwaps(e.vars && e.vars.swapped);
             flash(e.message, true);
         } finally {
             endProgress();
@@ -3666,12 +4140,12 @@
     // blur off (about 3× faster to render: crash lab, FUSION-NOTES), and get it back before export.
     // While it's on, every Whip caption the panel writes goes out light (compLook `light`); turning
     // it on also lightens the timeline's Whip captions already there, turning it off ("Make final")
-    // gives them their blur back. Resolve's Deliver page brings a reminder (watchPage), and a render
-    // started meanwhile a warning.
+    // gives them their blur back. For an export it goes off and on by itself (watchPage), and a render
+    // that takes light captions along anyway brings a warning (main.js lightWarning).
     async function lightOn() {
         S.settings.lightEdit = true;
         saveSettings();
-        S.lightAsk = 0;
+        S.lightAsk = null;
         // Resolve wouldn't switch any (blurSwitch): captions made light now couldn't be made final.
         if ((await switchBlur(false)) === null) {
             S.settings.lightEdit = false;
@@ -3681,7 +4155,7 @@
     }
 
     async function makeFinal() {
-        S.lightAsk = 0;
+        S.lightAsk = null;
         if (await switchBlur(true)) {
             S.settings.lightEdit = false;
             saveSettings();
@@ -3689,61 +4163,115 @@
         }
     }
 
+    // From the note while a dialog of Resolve's is up: the safe-zone mask off, as unticking it, and with light
+    // captions there too, those final. It waits for Resolve to close the dialog.
+    async function maskOff(light) {
+        S.lightAsk = null;
+        S.renderWarn = false;
+        setLook({ guide: false }, true);
+        try {
+            await call('guide', false, true, maskNet());
+            if (!light) flash(t('de.maskGone'));
+        } catch (e) {
+            flash(e.message, true);
+            return;
+        }
+        if (light) await makeFinal();
+    }
+
     // Turns the timeline's Whip captions' motion blur on (final) or off (light). True if all went,
     // false if some didn't (or the panel was busy), null if Resolve refused.
     async function switchBlur(on) {
         if (S.busy) return false;
+        let ok = false;
+        await whileBusy(async () => {
+            try {
+                const res = await call('whipBlur', on, timelineId());
+                ok = !res.failed && !res.cancelled;
+                const text = t(on ? 'de.madeFinal' : 'de.lightDone', { n: res.changed });
+                flash(res.failed ? `${text} ${t('de.blurFailed', { n: res.failed })}` : text, !!res.failed);
+            } catch (e) {
+                flash(e.message, true);
+                ok = null;
+            }
+        });
+        return ok;
+    }
+
+    // The panel's buttons off while fn works on the timeline.
+    async function whileBusy(fn) {
         S.busy = { since: Date.now() };
         S.message = null;
         renderScreen();
         renderFooter();
-        let ok = false;
         try {
-            const res = await call('whipBlur', on);
-            ok = !res.failed && !res.cancelled;
-            const text = t(on ? 'de.madeFinal' : 'de.lightDone', { n: res.changed });
-            flash(res.failed ? `${text} ${t('de.blurFailed', { n: res.failed })}` : text, !!res.failed);
-        } catch (e) {
-            flash(e.message, true);
-            ok = null;
+            return await fn();
         } finally {
             S.busy = null;
             renderScreen();
             renderFooter();
         }
-        return ok;
     }
 
-    // While light editing is on: once a second, which page Resolve shows. Turning to Deliver with
-    // light captions on the timeline brings the panel's "Make final" (and flashes its taskbar
-    // button: it may be behind Resolve). Off, it costs nothing.
+    // Light editing off by itself for an export (owner, 2026-12-26). Once a second, which page Resolve
+    // shows, and which timeline: on the Deliver page, the light captions of that timeline and of those
+    // in the render queue get their motion blur back, light editing on or off; off that page, a
+    // timeline the panel made final so goes light again (resolve.js exportReady, lightAgain). Looked at again
+    // after anything the panel does to the timeline (S.busy). Resolve gives no page while it renders:
+    // then nothing is touched. With a dialog of its own up it doesn't answer at all until it closes. That may
+    // be Quick Export, which nothing here can get ahead of: with light captions or the safe-zone mask on the
+    // timeline, a note says so meanwhile.
     let lastPage = null;
     let pageBusy = false;
+    let here = {}; // what the timeline open has that shouldn't be in an export: { light, mask }
     async function watchPage() {
-        if (!lightEditing() || !S.connected || S.busy || pageBusy || !api.page) {
-            if (!lightEditing()) lastPage = null;
+        if (pageBusy || !api.page) return;
+        if (!S.connected || S.busy) {
+            lastPage = null;
             return;
         }
         pageBusy = true;
+        const silent = setTimeout(() => {
+            if (!(here.light || here.mask) || S.busy || S.lightAsk) return;
+            S.lightAsk = { dialog: true, light: here.light, mask: here.mask };
+            renderFooter();
+        }, 2000);
         try {
-            const page = await call('page');
-            if (page === 'deliver' && lastPage !== 'deliver') {
-                const n = await call('lightCount');
-                if (n > 0) {
-                    S.lightAsk = n;
-                    renderFooter();
-                    if (api.attention) api.attention();
-                }
-            } else if (page !== 'deliver' && S.lightAsk) {
-                S.lightAsk = 0;
+            const { page, timeline, light, mask } = await call('page');
+            here = { light, mask };
+            clearTimeout(silent);
+            if (S.lightAsk && S.lightAsk.dialog) {
+                S.lightAsk = null;
                 renderFooter();
             }
-            lastPage = page;
+            const now = `${page} ${timeline}`;
+            if (!page || !timeline || now === lastPage || S.busy) return;
+            if (page === 'deliver') {
+                const res = await quietSwitch(() => call('exportReady', lightEditing()));
+                if (res.rendering) return;
+                S.lightAsk = res.failed ? { n: res.failed } : null;
+                if (res.failed && api.attention) api.attention();
+                if (res.changed) flash(t(lightEditing() ? 'de.autoFinal' : 'de.madeFinal', { n: res.changed }));
+                else renderFooter();
+            } else if (lightEditing()) {
+                const res = await quietSwitch(() => call('lightAgain', timeline));
+                if (res.rendering) return;
+                if (res.changed) flash(t('de.lightDone', { n: res.changed }));
+            }
+            lastPage = now;
         } catch (e) {
             // The next tick tries again; connection problems show in the header.
         } finally {
+            clearTimeout(silent);
             pageBusy = false;
         }
+    }
+
+    // The buttons go off only if it takes a moment: most times there's nothing to switch.
+    async function quietSwitch(fn) {
+        const work = fn();
+        const quick = await Promise.race([work.then(() => true, () => true), new Promise((r) => setTimeout(r, 250))]);
+        return quick || S.busy ? work : whileBusy(() => work);
     }
 
     // The last delivery on this timeline, with Undo (asks first, in place).
@@ -3804,7 +4332,7 @@
     // timeline's captions clip for clip. Those are found on whichever tracks they sit (by the
     // delivered ids where known): no track to choose.
     async function modifyNow() {
-        if (!(await fontsOk())) return;
+        if (!ready() || !(await fontsOk()) || !ready()) return;
         startProgress(S.data.captions.length);
         const ids = deliveredIds();
         const d = ids ? S.data.delivered : null;
@@ -3812,7 +4340,7 @@
         try {
             const res = await call('modify', {
                 captions: withDrift(S.data.captions).map(whipCaption), clips, look: compLook(), styleRef: styleRef(),
-                sent: d ? d.clips || null : null, ids, clipColor: look().clipColor || null
+                sent: d ? d.clips || null : null, ids, clipColor: look().clipColor || null, timelineId: timelineId()
             });
             noteRenderCache(res);
             renumber(res);
@@ -3831,10 +4359,12 @@
                     if (Array.isArray(res.ids)) d.ids = res.ids;
                 }
                 saveData();
-            }
-            flash(res.cancelled ? t('de.cancelledModify')
+            } else followSwaps(res.swapped);
+            if (res.left) flash(t('de.leftOver', { n: res.left }), true);
+            else flash(res.cancelled ? t(res.kept ? 'de.cancelled' : 'de.cancelledModify')
                 : (res.replaced ? t('de.replacedModify', { n: res.updated, was: res.before, track: res.track }) : t('de.updated', { n: res.updated })) + inspectorNote());
         } catch (e) {
+            followSwaps(e.vars && e.vars.swapped);
             flash(e.message, true);
         } finally {
             endProgress();
@@ -3856,7 +4386,7 @@
 
     function lookSig() {
         // Light editing is switched on the timeline as a whole (switchBlur), not a change to send.
-        return sig(JSON.stringify([styleRef(), Object.assign({}, compLook(), { light: undefined, cache: undefined }), look().hook || null]));
+        return sig(JSON.stringify([styleRef(), Object.assign({}, compLook(), { light: undefined, cache: undefined }), look().hook || null, hasCounters() ? [look().count, S.settings.language] : null]));
     }
 
     function placedSigs(clips) {
@@ -3971,8 +4501,14 @@
     async function updateNow() {
         const ch = editChanges();
         if (!ch) return;
+        const needs = proNeeds({ update: !ch.all });
+        if (needs.length) {
+            flash(needs[0] === 'update' ? t('pro.updateNote') : t('pro.needs', { what: proNames(needs) }), true);
+            return;
+        }
         if (ch.all) return modifyNow();
-        if (!(await fontsOk())) return;
+        const was = S.data;
+        if (!(await fontsOk()) || !ready() || S.data !== was) return;
         const d = S.data.delivered;
         const clips = finalClips();
         const caps = withDrift(S.data.captions);
@@ -3980,7 +4516,7 @@
         startProgress(changes.length);
         let fallback = false;
         try {
-            const res = await call('update', { changes, sent: d.clips || null, ids: d.ids || null, look: compLook(), styleRef: styleRef(), clipColor: look().clipColor || null });
+            const res = await call('update', { changes, sent: d.clips || null, ids: d.ids || null, look: compLook(), styleRef: styleRef(), clipColor: look().clipColor || null, timelineId: timelineId() });
             if (res.fallback) fallback = true;
             else {
                 noteRenderCache(res);
@@ -3994,12 +4530,13 @@
                 const lens = builtLens(d).slice();
                 for (const [i, p] of res.placed || []) lens[i] = p.end - p.start;
                 d.lens = lens;
-                d.clips = clips;
-                if (!res.cancelled) Object.assign(d, placedSigs(clips));
+                // Stopped: the captions left keep the times they went out at, and still show as changed.
+                if (!res.cancelled) Object.assign(d, { clips }, placedSigs(clips));
                 saveData();
                 flash((res.cancelled ? t('de.cancelledModify') : t('ed.updated', { n: res.updated })) + inspectorNote());
             }
         } catch (e) {
+            followSwaps(e.vars && e.vars.swapped);
             flash(e.message, true);
         } finally {
             endProgress();
@@ -4037,7 +4574,7 @@
         S.busy = { since: Date.now() };
         renderFooter();
         try {
-            const res = await call('removeCaptions', { ids: deliveredIds() });
+            const res = await call('removeCaptions', { ids: deliveredIds(), timelineId: timelineId() });
             // Undo last delivery has nothing left to take back.
             delete S.data.delivered;
             renumber(res);
@@ -4074,11 +4611,13 @@
             if (here && !here.n) {
                 return { msg: '', actions: [primary(t('de.toCreate'), () => setDeliverMode('create'), !!S.busy)] };
             }
+            if (proNeeds().length) return { msg: t('pro.needs', { what: proNames(proNeeds()) }), actions: [primary(t('pro.see'), () => go('settings'))] };
             return {
                 msg: here ? t('de.onTimeline', { n: here.n, tracks: here.tracks }) : '',
                 actions: [primary(t('de.apply', { n: caps }), () => modifyNow(), !caps || !here || !!S.busy)]
             };
         }
+        if (proNeeds().length) return { msg: t('pro.needs', { what: proNames(proNeeds()) }), actions: [primary(t('pro.see'), () => go('settings'))] };
         const track = deliverTrack();
         // One set of captions per timeline: new ones take the place of those there (resolve.js deliver).
         const here = captionsHere();
@@ -4089,13 +4628,13 @@
     }
 
     async function testCaption() {
-        if (!(await fontsOk())) return;
+        if (!ready() || !(await fontsOk()) || !ready() || !S.data.captions[S.pvIdx]) return;
         const track = deliverTrack();
         const i = S.pvIdx;
         S.busy = { since: Date.now() };
         renderFooter();
         try {
-            const res = await call('deliverTest', { caption: whipCaption(withDrift([S.data.captions[i]])[0], i), clip: finalClips()[i], look: compLook(), styleRef: S.settings.style, track });
+            const res = await call('deliverTest', { caption: whipCaption(withDrift([S.data.captions[i]])[0], i), clip: finalClips()[i], look: compLook(), styleRef: S.settings.style, track, timelineId: timelineId() });
             tested(res);
             if (track === 'new') useMadeTrack(res.track);
             else loadTracks();
@@ -4146,12 +4685,13 @@
         }
         const i = Math.min(S.pvIdx || 0, S.data.captions.length - 1);
         const track = deliverTrack();
-        const opts = { caption: whipCaption(withDrift([S.data.captions[i]])[0], i), clip: finalClips()[i], look: compLook(), styleRef: S.settings.style, track };
+        const opts = { caption: whipCaption(withDrift([S.data.captions[i]])[0], i), clip: finalClips()[i], look: compLook(), styleRef: S.settings.style, track, timelineId: timelineId() };
         const key = JSON.stringify(opts);
         if (key === liveKey) return;
         liveBusy = true;
         try {
             const res = await call('deliverTest', opts);
+            if (timelineId() !== opts.timelineId) return; // the panel went to another timeline
             liveKey = key;
             tested(res);
             if (track === 'new' || res.tidied) {
@@ -4187,7 +4727,7 @@
                     S.presets = [];
                     flash(e.message, true);
                 }
-                if (S.screen === 'presets' || S.screen === 'deliver') renderScreen();
+                if (S.screen === 'style' || S.screen === 'deliver') renderScreen();
             }, 0);
         }
         return S.presets || [];
@@ -4212,8 +4752,9 @@
             }
         }
         const next = Core.presets.apply(S.settings, p);
+        const wasBrush = Object.assign({}, brush());
         const dropped = [];
-        for (const part of [next.look, next.brush]) {
+        for (const part of [next.look, next.brush, next.look.hook]) {
             if (!part || !part.font) continue;
             if (!installed(part.font)) {
                 dropped.push(part.font);
@@ -4227,19 +4768,54 @@
         for (const k of Object.keys(L)) delete L[k];
         Object.assign(L, next.look);
         Object.assign(S.settings, { style: next.style, rules: next.rules, brush: next.brush });
-        // Which built-in the Style screen shows as chosen; a saved preset or a style pick clears it.
-        if (p.builtin) S.settings.preset = p.id;
-        else delete S.settings.preset;
+        // The preset the Style screen shows as chosen; picking a template clears it.
+        S.settings.preset = presetKey(p);
+        const regrouped = fitCaptions(wasBrush);
         saveSettings();
         renderScreen();
-        flash(dropped.length ? fontsMessage('se.appliedNoFonts', [...new Set(dropped)], { name: presetName(p) }) : t('se.applied', { name: presetName(p) }), dropped.length > 0);
+        flash(dropped.length ? fontsMessage('se.appliedNoFonts', [...new Set(dropped)], { name: presetName(p) })
+            : regrouped ? t('se.appliedRegrouped', { name: presetName(p), n: S.data.captions.length }) : t('se.applied', { name: presetName(p) }), dropped.length > 0);
     }
 
-    function viewPresets() {
+    // The captions already made follow the preset just applied: grouped again by its phrase rules
+    // when those change (one word at a time, two lines…; corrections, emphasis and pruned words
+    // stay), with the words painted by the old brush in the new one. One undo step, in Edit and in
+    // Deliver. Before, four-word captions met a one-word preset's size and ran off the frame.
+    // Returns whether they were grouped again.
+    function fitCaptions(wasBrush) {
+        const was = S.data.captions;
+        if (!was.length) return false;
+        const E = Core.edit;
+        const rules = S.settings.rules;
+        const key = (r) => JSON.stringify(['maxWords', 'maxChars', 'lines', 'sentenceBreak', 'pauseBreak', 'pauseSeconds'].map((k) => (r || {})[k]));
+        const regrouped = key(S.data.rules) !== key(rules);
+        let caps = regrouped ? E.regroup(was, rules, fps()) : was;
+        caps = E.rebrush(caps, wasBrush, brush());
+        if (brush().figures) caps = E.paintFigures(caps, brush());
+        if (caps === was) return false;
+        const last = lookHist.past.length - 1;
+        if (typeof lookHist.past[last] === 'string') lookHist.past[last] = { look: lookHist.past[last], captions: was, when: caps };
+        groupedBy.set(was, S.data.rules);
+        groupedBy.set(caps, Object.assign({}, rules));
+        const edited = S.data.edited;
+        if (regrouped) {
+            S.sel = -1;
+            S.playIdx = -1;
+            S.pvIdx = null;
+        }
+        commit(caps);
+        S.data.edited = edited; // grouping isn't an edit of the user's to warn about
+        return regrouped;
+    }
+
+    // Saves everything as it is now as a preset of yours (Deliver's Look). A name you have replaces it.
+    function savePresetRow() {
         const list = presetList();
+        const cur = currentPreset();
         const exists = (name) => list.some((p) => p.name.toLocaleLowerCase() === name.toLocaleLowerCase());
         const nameInput = h('input', {
-            type: 'text', class: 'field', maxlength: '60', value: S.presetName || '', placeholder: t('se.presetName'), 'aria-label': t('se.presetName'),
+            id: 'presetName', type: 'text', class: 'field', maxlength: '60', value: S.presetName != null ? S.presetName : cur && !cur.builtin ? cur.name : '',
+            placeholder: t('se.presetName'), 'aria-label': t('se.presetName'),
             oninput: (e) => {
                 S.presetName = e.target.value;
                 update();
@@ -4248,7 +4824,7 @@
                 if (e.key === 'Enter' && !saveBtn.disabled) save();
             }
         });
-        const saveBtn = h('button', { type: 'button', class: 'btn', onclick: () => save() });
+        const saveBtn = h('button', { type: 'button', class: 'btn small primary', onclick: () => save() });
         const update = () => {
             const name = Core.presets.cleanName(nameInput.value);
             saveBtn.disabled = !name;
@@ -4257,98 +4833,90 @@
         const save = () => {
             const name = Core.presets.cleanName(nameInput.value);
             if (!name) return;
+            // Your own looks are never limited; a Pro one kept under your name would just be that look.
+            if (proNeeds().includes('preset')) {
+                flash(t('pro.saveLook', { name: presetName(cur) }), true);
+                return;
+            }
             savePresetList(Core.presets.upsert(list, Core.presets.capture(S.settings, name)));
-            S.presetName = '';
+            S.presetName = null;
+            S.savingPreset = false;
+            S.settings.preset = 'mine:' + name;
+            saveSettings();
             renderScreen();
             flash(t('se.presetSaved', { name }));
         };
         update();
-        const row = (p) => h('div', { class: 'list-item', style: 'cursor:default' },
-            h('span', { style: 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: p.pack ? `${p.name} · ${p.pack}` : p.name },
-                p.name, p.pack ? h('span', { class: 'from-pack' }, p.pack) : null),
-            h('button', { type: 'button', class: 'btn small', onclick: () => applyPreset(p) }, t('se.apply')),
+        return h('div', { class: 'save-row' }, nameInput, saveBtn);
+    }
+
+    // Import a preset or a pack, export yours as one file.
+    function presetTools(list) {
+        return h('div', { class: 'pad', style: 'margin-top:10px;display:flex;flex-wrap:wrap;gap:8px' },
             h('button', {
-                type: 'button', class: 'icon-btn', title: t('se.export'), 'aria-label': `${t('se.export')}: ${p.name}`,
-                onclick: async () => {
+                type: 'button', class: 'btn small', onclick: async () => {
                     try {
-                        const saved = await call('exportPreset', p);
+                        const got = await call('importPreset');
+                        if (!got) return;
+                        if (got.pack) {
+                            // A pack: its presets go in together; a newer edition replaces the old one's.
+                            savePresetList(Core.presets.addPack(list, got.presets));
+                            renderScreen();
+                            flash(t('se.importedPack', { n: got.presets.length, pack: got.pack.name }) + (got.skipped ? ' ' + t('se.packSkipped', { n: got.skipped }) : ''));
+                            return;
+                        }
+                        const p = got.presets[0];
+                        const named = Object.assign({}, p, { name: Core.presets.freeName(list, p.name) });
+                        savePresetList(Core.presets.upsert(list, named));
+                        renderScreen();
+                        flash(t('se.imported', { name: named.name }));
+                    } catch (e) {
+                        flash(e.message, true);
+                    }
+                }
+            }, icon('upload', 14), ' ', t('se.import')),
+            h('button', {
+                type: 'button', class: 'btn small', disabled: !list.length, title: t('se.exportPackTitle'), onclick: async () => {
+                    try {
+                        const saved = await call('exportPack', list);
                         if (saved) flash(t('ed.exported', { path: saved }));
                     } catch (e) {
                         flash(e.message, true);
                     }
                 }
-            }, icon('download', 15)),
-            S.confirmDelete === p.name
-                ? h('button', {
-                    type: 'button', class: 'btn small', onclick: () => {
-                        S.confirmDelete = null;
-                        savePresetList(list.filter((x) => x !== p));
-                        renderScreen();
-                    }
-                }, t('se.deleteConfirm'))
-                : h('button', {
-                    type: 'button', class: 'icon-btn', title: t('se.delete'), 'aria-label': `${t('se.delete')}: ${p.name}`,
-                    onclick: () => {
-                        S.confirmDelete = p.name;
-                        renderScreen();
-                    }
-                }, icon('trash', 15)));
-        const importBtn = h('button', {
-            type: 'button', class: 'btn', onclick: async () => {
-                try {
-                    const got = await call('importPreset');
-                    if (!got) return;
-                    if (got.pack) {
-                        // A pack: its presets go in together; a newer edition replaces the old one's.
-                        savePresetList(Core.presets.addPack(list, got.presets));
-                        renderScreen();
-                        flash(t('se.importedPack', { n: got.presets.length, pack: got.pack.name }) + (got.skipped ? ' ' + t('se.packSkipped', { n: got.skipped }) : ''));
-                        return;
-                    }
-                    const p = got.presets[0];
-                    const named = Object.assign({}, p, { name: Core.presets.freeName(list, p.name) });
-                    savePresetList(Core.presets.upsert(list, named));
-                    renderScreen();
-                    flash(t('se.imported', { name: named.name }));
-                } catch (e) {
-                    flash(e.message, true);
-                }
-            }
-        }, icon('upload', 14), ' ', t('se.import'));
-        const packBtn = h('button', {
-            type: 'button', class: 'btn', disabled: !list.length, title: t('se.exportPackTitle'), onclick: async () => {
-                try {
-                    const saved = await call('exportPack', list);
-                    if (saved) flash(t('ed.exported', { path: saved }));
-                } catch (e) {
-                    flash(e.message, true);
-                }
-            }
-        }, icon('download', 14), ' ', t('se.exportPack'));
-        // Built-ins can be applied or copied into your own presets, not changed or deleted.
-        const builtinRow = (p) => h('div', { class: 'list-item', style: 'cursor:default' },
-            h('span', { style: 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: presetName(p) }, presetName(p)),
-            h('button', { type: 'button', class: 'btn small', onclick: () => applyPreset(p) }, t('se.apply')),
-            h('button', {
-                type: 'button', class: 'icon-btn', title: t('se.duplicate'), 'aria-label': `${t('se.duplicate')}: ${presetName(p)}`,
-                onclick: () => {
-                    const copy = Core.presets.parse(Core.presets.stringify(p));
-                    copy.name = Core.presets.freeName(list, presetName(p));
-                    savePresetList(Core.presets.upsert(list, copy));
-                    renderScreen();
-                    flash(t('se.duplicated', { name: copy.name }));
-                }
-            }, icon('copy', 15)));
-        return [
-            section(t('se.presets'), t('se.presetsHint')),
-            h('div', { class: 'sub-head' }, t('se.yourPresets')),
-            S.presets === null ? h('div', { class: 'busy pad' }, h('span', { class: 'spinner' }))
-                : h('div', { class: 'pad stack' }, list.length ? list.map(row) : h('p', { class: 'hint', style: 'margin:0' }, t('se.noPresets'))),
-            h('div', { class: 'pad', style: 'display:flex;gap:8px;margin-top:10px' }, nameInput, saveBtn),
-            h('div', { class: 'pad', style: 'margin-top:8px;display:flex;flex-wrap:wrap;gap:8px' }, importBtn, packBtn),
-            h('div', { class: 'sub-head' }, t('se.builtins')),
-            h('div', { class: 'pad stack' }, Core.builtins.BUILTINS.map(builtinRow))
-        ];
+            }, icon('download', 14), ' ', t('se.exportPack')));
+    }
+
+    // ------------------------------------------------------------ free and Pro (core/plan.js)
+
+    // 'pro' until licenses exist (docs/LICENSING.md): the bridge then says which one this copy is.
+    function plan() {
+        return S.appInfo && S.appInfo.plan === 'free' ? 'free' : 'pro';
+    }
+
+    // The Pro features the captions as set up now would use, in the free version; else none.
+    function proNeeds(opts) {
+        return plan() === 'free' ? Core.plan.needs(S.settings, Object.assign({ style: styleRef(), counters: styleRef().source === 'pack' && ownCounters() }, opts)) : [];
+    }
+
+    // "Business and Hook are Pro": what of this setup needs it.
+    function proNames(needs) {
+        const cur = currentPreset();
+        return needs.map((n) => (n === 'preset' && cur ? presetName(cur) : t('pro.' + n))).join(' + ');
+    }
+
+    // On Deliver, before anything is placed: what's Pro here, and that trying it is free.
+    function proNote() {
+        const needs = proNeeds();
+        return needs.length ? note([h('span', { class: 'pro-tag' }, 'PRO'), ' ', t('pro.note', { what: proNames(needs) })]) : null;
+    }
+
+    // Settings: which version this is, once the bridge says.
+    function viewPlan() {
+        if (!S.appInfo.plan) return null;
+        const free = plan() === 'free';
+        return h('div', { id: 'planBox' }, section(free ? t('pro.freeTitle') : t('pro.proTitle')),
+            h('p', { class: 'hint' }, free ? t('pro.freeText', { n: Core.builtins.BUILTINS.length }) : t('pro.proText')));
     }
 
     // Updates: check GitHub for a newer release, install it next to this version (it runs the
@@ -4454,6 +5022,7 @@
 
     function viewSettings() {
         return h('div', null,
+            viewPlan(),
             section(t('se.panel')),
             h('div', { class: 'row' }, h('span', { class: 'lbl' }, t('se.language')),
                 seg([['en', 'English'], ['es', 'Español']], S.settings.language === 'es' ? 'es' : 'en', (v) => {
@@ -4493,6 +5062,12 @@
             S.settings = { language: 'en', style: { source: 'pack', id: 'highlight' }, rules: Object.assign({}, Core.phrases.DEFAULT_RULES) };
         }
         window.i18n.setLanguage(S.settings.language);
+        // The first time the panel opens it starts on a finished look, not a bare style.
+        if (!S.settings.look && !S.settings.preset) {
+            const first = Core.builtins.BUILTINS.find((p) => p.id === 'caja-karaoke');
+            S.settings = Object.assign(Core.presets.apply(S.settings, first), { preset: first.id });
+            saveSettings();
+        }
         // Saved phrase rules from before 0.2.3: max words becomes per line (presets.migrateRules).
         const rules = Core.presets.migrateRules(S.settings.rules);
         if (rules && rules !== S.settings.rules) {
@@ -4548,15 +5123,23 @@
         setInterval(pollPlayhead, 300);
         setInterval(pollPlaced, 500);
         setInterval(watchPage, 1000);
+        // Another timeline opened while the panel was busy with this one.
+        setInterval(() => {
+            if (S.stale && !S.busy) refresh(true);
+        }, 400);
+        window.addEventListener('beforeunload', saveDataNow);
         if (api.onRender) {
             api.onRender((p) => {
+                if (p.state === 'light') {
+                    S.lightAsk = { n: p.light, rendered: true };
+                    renderFooter();
+                }
                 if (p.state !== 'start') return;
                 if (p.guide) {
                     S.renderWarn = true;
                     if (S.screen === 'deliver') renderScreen();
                 }
-                const warn = [p.guide ? t('de.guideRenderShort') : '', p.light ? t('de.lightRender') : ''].filter(Boolean).join(' ');
-                if (warn) flash(warn, true);
+                if (p.guide) flash(t('de.guideRenderShort'), true);
             });
         }
         if (api.onProgress) {

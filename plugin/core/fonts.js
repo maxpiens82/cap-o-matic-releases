@@ -66,13 +66,13 @@
         return text == null ? text : String(text).replace(/[^\u0000-ÿ]/gu, '?');
     }
 
-    // Family and style of each font in an sfnt file (TrueType/OpenType, or every font of a .ttc
-    // collection), from its name table, the way Fusion lists them: the typographic family and
-    // subfamily (name IDs 16/17) when present, else the legacy pair (1/2). read(offset, length)
-    // returns those bytes as a Uint8Array (shorter at the end of the file).
-    function sfntNames(read) {
-        const u16 = (b, o) => (b[o] << 8) | b[o + 1];
-        const u32 = (b, o) => ((b[o] << 24) >>> 0) + ((b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+    const u16 = (b, o) => (b[o] << 8) | b[o + 1];
+    const s16 = (b, o) => (u16(b, o) << 16) >> 16;
+    const u32 = (b, o) => ((b[o] << 24) >>> 0) + ((b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+
+    // The tables of each font in an sfnt file (TrueType/OpenType, or every font of a .ttc
+    // collection): [{ name: { at, len } }].
+    function sfntTables(read) {
         const head = read(0, 12);
         if (head.length < 12) return [];
         let offsets = [0];
@@ -86,12 +86,21 @@
         for (const base of offsets) {
             const dir = read(base, 12);
             if (dir.length < 12) continue;
-            const numTables = Math.min(u16(dir, 4), 200);
-            const recs = read(base + 12, 16 * numTables);
-            let name = null;
-            for (let i = 0; i + 16 <= recs.length; i += 16) {
-                if (String.fromCharCode(recs[i], recs[i + 1], recs[i + 2], recs[i + 3]) === 'name') name = { at: u32(recs, i + 8), len: u32(recs, i + 12) };
-            }
+            const recs = read(base + 12, 16 * Math.min(u16(dir, 4), 200));
+            const tables = {};
+            for (let i = 0; i + 16 <= recs.length; i += 16) tables[String.fromCharCode(recs[i], recs[i + 1], recs[i + 2], recs[i + 3])] = { at: u32(recs, i + 8), len: u32(recs, i + 12) };
+            out.push(tables);
+        }
+        return out;
+    }
+
+    // Family and style of each font in an sfnt file, from its name table, the way Fusion lists them: the typographic family and
+    // subfamily (name IDs 16/17) when present, else the legacy pair (1/2). read(offset, length)
+    // returns those bytes as a Uint8Array (shorter at the end of the file).
+    function sfntNames(read) {
+        const out = [];
+        for (const tables of sfntTables(read)) {
+            const name = tables.name;
             if (!name || name.len < 6 || name.len > 1 << 20) continue;
             const t = read(name.at, name.len);
             const count = u16(t, 2);
@@ -115,6 +124,52 @@
             if (family) out.push({ family, style });
         }
         return out;
+    }
+
+    // What makes the digits of a font as wide as its widest one in Text+, for a number that counts:
+    // { digit, marks: { '.', ',' }, blank }, or null when the file doesn't say. Text+'s Force Monospaced
+    // gives every letter the font's average width (OS/2 xAvgCharWidth); digit is what's missing (or
+    // over), and marks what a blank lacks to be as wide as that mark. Both in Text+ CharacterSpacing,
+    // where 1 is Size × the frame's width (measured in Resolve 21.2, 2026-12-25). blank: a plain
+    // space, in the fonts without the no-break one (Text+ draws a crossed box for it). index: which font
+    // of the file.
+    function sfntDigits(read, index) {
+        const t = sfntTables(read)[index || 0];
+        if (!t || !t.head || !t.hhea || !t.hmtx || !t.cmap || !t['OS/2']) return null;
+        const em = u16(read(t.head.at, 20), 18);
+        const hhea = read(t.hhea.at, 36);
+        const os2 = read(t['OS/2'].at, 78);
+        // Some old fonts leave hhea's line empty: Windows' own (usWinAscent, usWinDescent) then.
+        const line = (s16(hhea, 4) - s16(hhea, 6) || u16(os2, 74) + u16(os2, 76)) / em;
+        const wide = u16(hhea, 34);
+        const cmap = read(t.cmap.at, Math.min(t.cmap.len, 1 << 20));
+        let sub = 0;
+        for (let i = 0; i < u16(cmap, 2) && !sub; i++) {
+            const at = u32(cmap, 4 + 8 * i + 4);
+            if (u16(cmap, 4 + 8 * i) === 3 && u16(cmap, at) === 4) sub = at;
+        }
+        if (!sub || !wide || !(line > 0)) return null;
+        const segs = u16(cmap, sub + 6) / 2;
+        const glyph = (c) => {
+            for (let k = 0; k < segs; k++) {
+                if (c > u16(cmap, sub + 14 + 2 * k)) continue;
+                const start = u16(cmap, sub + 16 + 2 * (segs + k));
+                if (c < start) return 0;
+                const delta = u16(cmap, sub + 16 + 2 * (2 * segs + k));
+                const at = sub + 16 + 2 * (3 * segs + k);
+                const range = u16(cmap, at);
+                const g = range ? u16(cmap, at + range + 2 * (c - start)) : c;
+                return range && !g ? 0 : (g + delta) & 0xffff;
+            }
+            return 0;
+        };
+        const advance = (ch) => u16(read(t.hmtx.at + 4 * Math.min(glyph(ch.charCodeAt(0)), wide - 1), 2), 0) / em;
+        const spacing = (ems) => (ems * LINE_PER_SIZE) / line;
+        const widest = Math.max(...[...'0123456789'].map(advance));
+        const blank = glyph(0xa0) ? '\u00a0' : ' ';
+        const out = { digit: spacing(widest - s16(os2, 2) / em), marks: {}, blank };
+        for (const m of ['.', ',']) out.marks[m] = spacing(advance(m) - advance(blank));
+        return [out.digit, out.marks['.'], out.marks[',']].every(Number.isFinite) ? out : null;
     }
 
     // [{ family, style }] → [{ family, styles }], families A–Z, styles light to heavy.
@@ -154,5 +209,5 @@
     // ExtraBold (line 1.219 em) at 0.651 em per Size×width, Poppins Bold (1.400 em) at 0.580.
     const LINE_PER_SIZE = 0.8;
 
-    return { parseRegistry, parseRegistryFiles, sfntNames, groupFamilies, missing, needed, FONT_STYLES, styleFor, cssWeight, isItalic, LINE_PER_SIZE };
+    return { parseRegistry, parseRegistryFiles, sfntNames, sfntDigits, groupFamilies, missing, needed, FONT_STYLES, styleFor, cssWeight, isItalic, LINE_PER_SIZE };
 });

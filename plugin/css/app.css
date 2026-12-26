@@ -89,6 +89,8 @@ button:disabled { cursor: default; opacity: .45; }
 
 .seg { display: flex; gap: 2px; background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 2px; }
 .seg button { flex: 1; border: 0; border-radius: 4px; padding: 5px 10px; font-size: 12px; font-weight: 500; white-space: nowrap; background: transparent; color: var(--muted); }
+/* Edit's six modes fit the narrowest panel (480 px). */
+.pad.modes .seg button { padding-left: 6px; padding-right: 6px; }
 .seg button.on { background: #3a3a41; color: var(--text-strong); box-shadow: 0 1px 0 rgba(0,0,0,.4); }
 .seg button .whip-icon { display: block; width: 44px; height: 22px; margin: -3px auto; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .whip-icon .word { fill: currentColor; stroke: none; }
@@ -118,10 +120,24 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 .tile { display: flex; flex-direction: column; padding: 0; border-radius: 8px; overflow: hidden; text-align: left; background: #232327; border: 1px solid #303036; }
 .tile.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .stage { height: 96px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 6px; font-size: 14px; line-height: 1.15; overflow: hidden; }
-.stage > span { white-space: nowrap; }
+.stage > span { display: inline-block; white-space: nowrap; }
 .stage span span { margin: 0 .12em; }
+.stage-name { font-size: 14px; font-weight: 600; color: var(--text); }
+.sub-note { margin-left: 8px; font-weight: 400; font-size: 11.5px; color: var(--muted-2); }
+.pro-tag { flex: none; padding: 1px 5px; border-radius: 4px; font-size: 9.5px; font-weight: 700; letter-spacing: .06em; color: var(--accent-ink); background: var(--accent); }
+/* One of your presets: export and delete over its card. */
+.own-tile { position: relative; display: grid; }
+.own-actions { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity .12s; }
+.own-actions .icon-btn { background: rgba(20, 20, 22, .8); }
+.own-tile:hover .own-actions, .own-tile:focus-within .own-actions { opacity: 1; }
+.preset-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.preset-row strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12.5px; }
+.save-row { display: flex; gap: 8px; padding: 4px 14px 6px 120px; }
+.pv-try { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 6px; }
+.btn.more { background: transparent; color: var(--muted); }
+.btn.more:hover { color: var(--text); }
 .tile-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; }
-.tile-meta .n { font-weight: 600; font-size: 12.5px; color: var(--text); }
+.tile-meta .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12.5px; color: var(--text); }
 .tile-meta .t { font-size: 10.5px; color: #9a9aa3; }
 
 .list-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px; border-radius: 6px; font-size: 12.5px; background: var(--bar); border: 1px solid var(--line); text-align: left; }
@@ -165,6 +181,13 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 /* Prune: a pruned word stays in its place, struck through, until it's kept again. */
 .word.pruned { color: var(--muted-2); background: transparent; border-style: dashed; text-decoration: line-through; opacity: 0.7; }
 .word.pruned:hover { opacity: 1; }
+.word.dim { opacity: .4; cursor: default; }
+.word.counts { color: var(--accent); border-color: var(--accent); }
+.num-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.num-fields { display: flex; gap: 8px; }
+.num-field { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.num-field.wide { flex: 1.8; }
+.brush .check { padding-left: 0; padding-right: 0; }
 .prune-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 /* Edit: title, modes, hint or brush, spelling bar stay at the top; only the captions scroll. */
 .ed-sticky { position: sticky; top: 0; z-index: 5; background: var(--bg); padding-bottom: 2px; border-bottom: 1px solid transparent; }
@@ -204,12 +227,12 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 
 /* Deliver */
 .pv-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; padding: 0 14px 8px; }
-.pv-zone-pick { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.pv-zone-pick, .pv-zone-pick label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .pv-zone-pick .field { width: auto; height: 26px; padding: 0 6px; }
 .stepper { display: flex; align-items: center; gap: 4px; margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .stepper .icon-btn { width: 24px; height: 24px; font-size: 15px; }
 .mono { font-family: var(--mono); min-width: 54px; text-align: center; }
-.pv-wrap { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 0 14px 4px; }
+.pv-wrap { position: relative; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 0 14px 4px; }
 /* A Whip word's own directions (right-click it): its two dials under the preview. */
 .pv-aim { align-self: stretch; border: 1px solid var(--line); border-radius: 8px; padding: 4px 0; }
 .pv-aim > .row:first-child { display: flex; align-items: baseline; gap: 12px; }
@@ -225,6 +248,11 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 /* The stand-in person (assets/silhouette.svg), whole: head top at 27 % of the frame (like the owner's 9:16 test
    clip), feet just above the bottom. */
 .pv-figure { position: absolute; left: 50%; top: 27%; height: 69%; transform: translateX(-50%); pointer-events: none; }
+/* A frame of the timeline instead of the person, and its buttons: beside a 9:16 preview, over a 16:9 one's corner. */
+.pv-shot { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.pv-shot-tools { position: absolute; top: 0; right: 14px; z-index: 2; display: flex; flex-direction: column; gap: 6px; }
+.pv-shot-tools .icon-btn { background: rgba(20, 20, 22, .8); font-size: 15px; }
+.pv-shot-tools .icon-btn:disabled { opacity: .4; }
 .pv-guide { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .7; pointer-events: none; }   /* the mask's opacity (resolve.js GUIDE_OPACITY) */
 .swatch-custom.on { outline: 2px solid var(--text-strong); outline-offset: 1px; }
 .swatch-pick { flex-shrink: 0; width: 28px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line-2); border-radius: 4px; background: var(--field); color: var(--muted); }

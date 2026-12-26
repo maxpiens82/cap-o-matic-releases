@@ -10,19 +10,19 @@
             downloads: 'Downloads', restarting: 'Restarting Resolve…',
             endTitle: "That's the whole workflow.",
             endText: 'Download Cap-o-matic, drop it on the Console, and caption your next video.',
-            download: 'Download the latest version', needs: 'Free · Pro coming soon · Windows · DaVinci Resolve Studio',
+            download: 'Download the latest version', needs: 'Free · Pro coming soon · Windows · DaVinci Resolve Studio 21',
             back: 'Previous step', next: 'Next step', play: 'Play', pause: 'Pause', count: 'Step {n} of {total}',
             console: [
-                '[Cap-o-matic] Cap-o-matic 0.2.25 is installed.',
-                '[Cap-o-matic] Fonts installed: Bebas Neue Regular, Poppins Bold.',
+                '[Cap-o-matic] Cap-o-matic 0.2.29 is installed.',
+                '[Cap-o-matic] Fonts installed: Kanit Black, Outfit ExtraBold.',
                 '[Cap-o-matic] Restart DaVinci Resolve, then open Workspace > Workflow Integrations > Cap-o-matic.'
             ],
             steps: {
                 install: ['Install', "Download the .lua file and drop it on Resolve's Console (Workspace → Console). Restart Resolve, then open Cap-o-matic from Workspace → Workflow Integrations."],
-                look: ['Pick a look', 'Start from a ready-made preset, or a base style you tune yourself: font, colors, outline, size and position.'],
+                look: ['Pick a look', '39 finished looks, each with its own font and movement. Then make it yours: font, colors, size and position.'],
                 transcribe: ['Transcribe', "One click turns your timeline's speech into words with exact timing, split into short captions."],
-                edit: ['Edit', 'Spelling comes checked: fix or retype a word, prune the ones you don\'t need, regroup captions, or paint a word with the emphasis brush so it stands out.'],
-                deliver: ['Deliver', 'The captions land on a new track as animated titles, word by word, ready to render. Changed your mind? Restyle them in place.'],
+                edit: ['Edit', 'Spelling comes checked: fix or retype a word, prune the ones you don\'t need, or regroup captions. Paint a word with the emphasis brush so it stands out, and make a number count up to its value.'],
+                deliver: ['Deliver', 'The preview shows what each app covers with its buttons. Then the captions land on a new track as animated titles, word by word, ready to render. Changed your mind? Restyle them in place.'],
                 updates: ['Stay up to date', 'The panel tells you when a new version is out, and it installs from Settings → Updates. Your presets and settings stay.']
             }
         },
@@ -34,19 +34,19 @@
             downloads: 'Descargas', restarting: 'Reiniciando Resolve…',
             endTitle: 'Ese es todo el flujo.',
             endText: 'Descargá Cap-o-matic, soltalo en la consola y subtitulá tu próximo video.',
-            download: 'Descargá la última versión', needs: 'Gratis · Pro muy pronto · Windows · DaVinci Resolve Studio',
+            download: 'Descargá la última versión', needs: 'Gratis · Pro muy pronto · Windows · DaVinci Resolve Studio 21',
             back: 'Paso anterior', next: 'Paso siguiente', play: 'Reproducir', pause: 'Pausa', count: 'Paso {n} de {total}',
             console: [
-                '[Cap-o-matic] Cap-o-matic 0.2.25 está instalado.',
-                '[Cap-o-matic] Fuentes instaladas: Bebas Neue Regular, Poppins Bold.',
+                '[Cap-o-matic] Cap-o-matic 0.2.29 está instalado.',
+                '[Cap-o-matic] Fuentes instaladas: Kanit Black, Outfit ExtraBold.',
                 '[Cap-o-matic] Reinicia DaVinci Resolve y abre Workspace > Workflow Integrations > Cap-o-matic.'
             ],
             steps: {
                 install: ['Instalá', 'Descargá el archivo .lua y soltalo en la consola de Resolve (Workspace → Console). Reiniciá Resolve y abrí Cap-o-matic desde Workspace → Workflow Integrations.'],
-                look: ['Elegí un estilo', 'Arrancá de un preset armado o de un estilo base que ajustás vos: fuente, colores, contorno, tamaño y posición.'],
+                look: ['Elegí un look', '39 looks terminados, cada uno con su fuente y su movimiento. Después lo hacés tuyo: fuente, colores, tamaño y posición.'],
                 transcribe: ['Transcribí', 'Un clic convierte lo que se dice en tu timeline en palabras con su tiempo exacto, divididas en subtítulos cortos.'],
-                edit: ['Editá', 'La ortografía ya viene revisada: corregí o reescribí una palabra, podá las que sobran, reagrupá subtítulos o pintá una palabra con el pincel de énfasis para que resalte.'],
-                deliver: ['Entregá', 'Los subtítulos caen en una pista nueva como títulos animados, palabra por palabra, listos para renderizar. ¿Cambiaste de idea? Cambiales el estilo ahí mismo.'],
+                edit: ['Editá', 'La ortografía ya viene revisada: corregí o reescribí una palabra, podá las que sobran o reagrupá subtítulos. Pintá una palabra con el pincel de énfasis para que resalte, y hacé que un número suba hasta su valor.'],
+                deliver: ['Entregá', 'La vista previa te muestra lo que tapa cada app con sus botones. Después los subtítulos caen en una pista nueva como títulos animados, palabra por palabra, listos para renderizar. ¿Cambiaste de idea? Cambiales el estilo ahí mismo.'],
                 updates: ['Mantenete al día', 'El panel te avisa cuando sale una versión nueva, y se instala desde Ajustes → Actualizaciones. Tus presets y ajustes quedan como están.']
             }
         }
@@ -59,6 +59,7 @@
     const T0 = 108000;
     const PRESET = 'gancho-amarillo';
     const EMPH = /^(watching|mirando)/i;
+    const NUMBER = /^39/;
 
     const $ = (id) => document.getElementById(id);
     const stage = $('stage');
@@ -240,7 +241,8 @@
     }
 
     // Plays delivered captions in the viewer the way Pop draws them: words appear as spoken, the
-    // spoken one in the accent colour, emphasized words in their own.
+    // spoken one in the accent colour, emphasized words in their own, and a number that counts runs
+    // on the panel's own timing (core/count.js).
     async function playCaptions(opts) {
         if (run.fast) return;
         const caps = opts.captions;
@@ -250,7 +252,9 @@
         const end = clips[clips.length - 1].end + 10;
         const box = $('viewerCap');
         const t0 = performance.now();
+        const C = pw().CapCore.count;
         let shown = '';
+        let counters = [];
         for (;;) {
             check();
             const f = Math.round(start + ((performance.now() - t0) / 1000) * FPS * 1.15);
@@ -269,6 +273,7 @@
             }
             if (key !== shown) {
                 shown = key;
+                counters = [];
                 const hold = poster && words.some((w, k) => w.emph && k <= active);
                 box.replaceChildren(...words.map((w, k) => {
                     const s = document.createElement('span');
@@ -279,13 +284,18 @@
                         s.style.color = accent;
                     }
                     if (w.emph && w.emph.color) s.style.color = w.emph.color;
+                    const c = w.count && C.resolve(w.text, w.count);
+                    if (c) counters.push({ s, c, span: C.span(c, { f: w.start, fe: w.end }, { hidden: true, end: clips[i].end, fps: FPS }) });
                     return s;
                 }));
+                // As wide as the final number, so its neighbours stay put.
+                for (const n of counters) n.s.style.width = getComputedStyle(n.s).width;
                 if (hold) {
                     document.body.classList.add('posed');
                     await new Promise(() => {});
                 }
             }
+            for (const { s, c, span } of counters) s.textContent = C.run(c, (f - span[0]) / (span[1] - span[0]));
             await new Promise((r) => setTimeout(r, 1000 / FPS));
         }
         box.replaceChildren();
@@ -372,6 +382,14 @@
         {
             id: 'look',
             async run() {
+                // Down the gallery and back, so its variety shows.
+                const screen = pd().getElementById('screen');
+                if (!run.fast) {
+                    for (const top of [700, 1500, 2300, 0]) {
+                        screen.scrollTo({ top, behavior: 'smooth' });
+                        await wait(top ? 1000 : 900);
+                    }
+                }
                 await press(() => pd().querySelector(`.tile[data-preset="${PRESET}"]`), 800);
                 await wait(1400);
             }
@@ -399,6 +417,9 @@
                 // Green, so the painted word stands apart from Pop's yellow spoken word.
                 await press(() => [...pd().querySelectorAll('.brush .swatch')].find((s) => getComputedStyle(s).backgroundColor === 'rgb(124, 242, 154)'), 500);
                 await press(() => [...pd().querySelectorAll('#capList .word')].find((w) => EMPH.test(w.textContent)));
+                await wait(1100);
+                await press(buttonWithText(pt('num.tab')));
+                await press(() => [...pd().querySelectorAll('#capList .word')].find((w) => NUMBER.test(w.textContent)));
                 await wait(1400);
             }
         },
@@ -406,10 +427,13 @@
             id: 'deliver',
             async run() {
                 await press(nav(3));
-                // Applying a preset turns the safe-zone guide back on; the preview reads better without it.
-                const guide = await waitFor(() => pd().querySelector('.pv-zone-pick input'));
-                if (guide.checked) guide.click();
-                await wait(1800);
+                // The safe zones for a moment, then off: the caption reads better without them.
+                const guide = () => pd().querySelector('.pv-zone-pick input');
+                await waitFor(guide);
+                if (!guide().checked) await press(guide);
+                await wait(1700);
+                if (guide().checked) await press(guide);
+                await wait(1200);
                 await press(footerButton);
                 const opts = await waitFor(() => pw().__mockLastDeliver);
                 const lane = $('capLane');
@@ -432,10 +456,10 @@
         {
             id: 'updates',
             async run() {
-                // Settings is the rail's last button (Presets sits before it since 0.2.5).
+                // Settings is the rail's last button.
                 await press(() => [...pd().querySelectorAll('.rail .nav')].pop());
                 await press(buttonWithText(pt('up.check')));
-                await waitFor(() => buttonWithText(pt('up.install', { v: '0.2.26' }))());
+                await waitFor(() => buttonWithText(pt('up.install', { v: '0.2.30' }))());
                 await wait(1600);
                 $('end').classList.add('show');
                 await moveTo(REST, 600);

@@ -56,105 +56,117 @@
    "speaker": null
   },
   {
-   "text": "un",
+   "text": "uno",
    "start": 108152,
-   "end": 108159,
+   "end": 108161,
    "speaker": null
   },
   {
-   "text": "estilo,",
-   "start": 108161,
-   "end": 108174,
+   "text": "de",
+   "start": 108163,
+   "end": 108170,
    "speaker": null
   },
   {
-   "text": "transcribí",
-   "start": 108182,
-   "end": 108201,
+   "text": "39",
+   "start": 108172,
+   "end": 108188,
+   "speaker": null
+  },
+  {
+   "text": "estilos.",
+   "start": 108190,
+   "end": 108205,
+   "speaker": null
+  },
+  {
+   "text": "Transcribí",
+   "start": 108221,
+   "end": 108240,
    "speaker": null
   },
   {
    "text": "con",
-   "start": 108203,
-   "end": 108212,
+   "start": 108242,
+   "end": 108251,
    "speaker": null
   },
   {
    "text": "un",
-   "start": 108214,
-   "end": 108221,
+   "start": 108253,
+   "end": 108260,
    "speaker": null
   },
   {
    "text": "clic,",
-   "start": 108223,
-   "end": 108233,
+   "start": 108262,
+   "end": 108272,
    "speaker": null
   },
   {
    "text": "corregí",
-   "start": 108241,
-   "end": 108256,
+   "start": 108280,
+   "end": 108295,
    "speaker": null
   },
   {
    "text": "cualquier",
-   "start": 108258,
-   "end": 108276,
+   "start": 108297,
+   "end": 108315,
    "speaker": null
   },
   {
    "text": "palabra",
-   "start": 108278,
-   "end": 108293,
+   "start": 108317,
+   "end": 108332,
    "speaker": null
   },
   {
    "text": "y",
-   "start": 108295,
-   "end": 108301,
+   "start": 108334,
+   "end": 108340,
    "speaker": null
   },
   {
    "text": "poné",
-   "start": 108303,
-   "end": 108313,
-   "speaker": null
-  },
-  {
-   "text": "subtítulos",
-   "start": 108315,
-   "end": 108334,
-   "speaker": null
-  },
-  {
-   "text": "animados",
-   "start": 108336,
+   "start": 108342,
    "end": 108352,
    "speaker": null
   },
   {
-   "text": "directo",
+   "text": "subtítulos",
    "start": 108354,
-   "end": 108369,
+   "end": 108373,
+   "speaker": null
+  },
+  {
+   "text": "animados",
+   "start": 108375,
+   "end": 108391,
+   "speaker": null
+  },
+  {
+   "text": "directo",
+   "start": 108393,
+   "end": 108408,
    "speaker": null
   },
   {
    "text": "en",
-   "start": 108371,
-   "end": 108378,
+   "start": 108410,
+   "end": 108417,
    "speaker": null
   },
   {
    "text": "tu",
-   "start": 108380,
-   "end": 108387,
+   "start": 108419,
+   "end": 108426,
    "speaker": null
   },
   {
    "text": "timeline.",
-   "start": 108389,
-   "end": 108405,
+   "start": 108428,
+   "end": 108444,
    "speaker": null
   }
  ]

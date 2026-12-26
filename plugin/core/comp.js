@@ -3,9 +3,9 @@
 // Active Text+ that shows only the spoken word through stepped write-on keyframes. Whip is its
 // own recipe: one Text+ per word, moved by Vector Results (buildWhip).
 (function (root, factory) {
-    if (typeof module === 'object' && module.exports) module.exports = factory(require('./textfx'), require('./fonts'), require('./whip'));
-    else (root.CapCore = root.CapCore || {}).comp = factory(root.CapCore.textfx, root.CapCore.fonts, root.CapCore.whip);
-})(this, function (textfx, fonts, whip) {
+    if (typeof module === 'object' && module.exports) module.exports = factory(require('./textfx'), require('./fonts'), require('./whip'), require('./count'));
+    else (root.CapCore = root.CapCore || {}).comp = factory(root.CapCore.textfx, root.CapCore.fonts, root.CapCore.whip, root.CapCore.count);
+})(this, function (textfx, fonts, whip, count) {
     'use strict';
 
     const STYLES = {
@@ -121,7 +121,7 @@
     }
 
     function toolBlock(name, type, inputs) {
-        const rows = Object.entries(inputs).map(([k, v]) => `\t\t\t\t${k} = ${input(v)}`).join(',\n');
+        const rows = Object.entries(inputs).filter(([, v]) => v !== undefined).map(([k, v]) => `\t\t\t\t${k} = ${input(v)}`).join(',\n');
         return `\t\t${name} = ${type} {\n\t\t\tInputs = {\n${rows}\n\t\t\t},\n\t\t},\n`;
     }
 
@@ -156,6 +156,21 @@
         return `\t\t${name} = BezierSpline {\n\t\t\tNameSet = true,\n\t\t\tKeyFrames = {\n${rows}\n\t\t\t}\n\t\t},\n`;
     }
 
+    // A Text+ text that changes from frame to frame. The keys are written as in Resolve's own Radar
+    // template (Fusion Templates → Motion Graphics): each one's number is only its order, the text
+    // rides in Value. keys: [[frame, text]], a key on every frame of a stretch that changes.
+    function textSpline(name, keys) {
+        const rows = keys.map(([f, s]) => `\t\t\t\t[${f}] = { ${f}, Flags = { Linear = true, LockedY = true }, Value = Text { Value = ${lua(s)} } }`).join(',\n');
+        return `\t\t${name} = BezierSpline {\n\t\t\tNameSet = true,\n\t\t\tKeyFrames = {\n${rows}\n\t\t\t}\n\t\t},\n`;
+    }
+
+    // The same for character-level styling: keys [[frame, rows]], each held until the next. Stepped:
+    // between linear keys Text+ mixes both frames' ranges (the line jumped 9 px, Resolve 21.2).
+    function styleSpline(name, keys) {
+        const rows = keys.map(([f, r]) => `\t\t\t\t[${f}] = { ${f}, Flags = { StepIn = true, LockedY = true }, Value = StyledText { Array = { ${r.join(', ')} }, Value = "" } }`).join(',\n');
+        return `\t\t${name} = BezierSpline {\n\t\t\tNameSet = true,\n\t\t\tKeyFrames = {\n${rows}\n\t\t\t}\n\t\t},\n`;
+    }
+
     // Text+ element colors are premultiplied: white at alpha 0.42 still renders white (render check
     // 2026-10-13, Spotlight over black), so a see-through color carries its alpha in RGB too.
     function color(n, hex, alpha) {
@@ -180,7 +195,7 @@
     // real Resolve export does it (tests/fixtures/template-cls-dropshadow.comp): entries
     // { property, first char, last char (inclusive), Value | String }, characters counted like
     // JavaScript string indexes. Unlike WordSizeX/Y, a CLS size reflows the line.
-    const CLS = { font: 100, style: 109, size: 102, red: 2401 };
+    const CLS = { font: 100, style: 109, size: 102, monospaced: 107, spacing: 1300, red: 2401 };
     const styleFor = fonts.styleFor;
 
     // opts: { size (the layer's Text+ size), colors (false: layout only), emphOf }
@@ -204,35 +219,161 @@
             `${t}\t\t},\n${t}\t\tValue = ""\n${t}\t},\n${t}},\n`;
     }
 
+    // A number that counts (count.slot, at character `from`): its digits are as wide as each other,
+    // so the words around it don't move. Force Monospaced on them alone does it, at the font's
+    // average width, too much or too little in many: font (fonts.sfntDigits, when known) evens it out
+    // with spacing, half on each side so the digits sit in the middle, and makes the blanks that hold
+    // a mark as wide as one. spacing: the layer's own. before: how much bigger the number is than the
+    // character before it (Text+ counts spacing in each letter's own size), 0 without one.
+    function slotRows(s, from, font, spacing, before) {
+        const put = (code, a, b, v) => `{ ${code}, ${from + a}, ${from + b}, Value = ${num(v)} }`;
+        const rows = s.cells.map(([a, b]) => put(CLS.monospaced, a, b, 1));
+        if (!font) return rows;
+        const extra = new Map();
+        const add = (i, v) => v && extra.set(i, (extra.get(i) || 0) + v);
+        for (const [a, b] of s.cells) {
+            add(a - 1, (font.digit / 2) * (a ? 1 : before));
+            for (let i = a; i < b; i++) add(i, font.digit);
+            add(b, font.digit / 2);
+        }
+        for (const i of s.gaps) add(i, font.marks[s.mark] || 0);
+        const at = [...extra.keys()].sort((a, b) => a - b);
+        at.forEach((i, k) => {
+            if (k && at[k - 1] === i - 1 && extra.get(at[k - 1]) === extra.get(i)) return; // in the row before
+            let j = i;
+            while (extra.get(j + 1) === extra.get(i)) j++;
+            rows.push(put(CLS.spacing, i, j, spacing + extra.get(i)));
+        });
+        return rows;
+    }
+
+    // Rows per frame, keyed only where they change: [[frame, rows]].
+    function changes(frames, rowsAt) {
+        const keys = [];
+        for (const f of frames) {
+            const rows = rowsAt(f);
+            if (!keys.length || keys[keys.length - 1][1].join() !== rows.join()) keys.push([f, rows]);
+        }
+        return keys;
+    }
+
+    // A CLS modifier whose rows change over time (keys as changes() gives them).
+    function clsOver(name, text, keys) {
+        if (keys.length < 2) return clsTool(name, text, keys[0][1]);
+        return `\t\t${name} = StyledTextCLS {\n\t\t\tInputs = {\n\t\t\t\tText = ${input(text)},\n\t\t\t\tCharacterLevelStyling = ${input({ op: `${name}Keys`, src: 'Value' })},\n\t\t\t},\n\t\t},\n` + styleSpline(`${name}Keys`, keys);
+    }
+
     function clsTool(name, text, rows) {
-        return `\t\t${name} = StyledTextCLS {\n\t\t\tInputs = {\n\t\t\t\tText = Input { Value = ${lua(text)}, },\n${clsInput(rows, 4)}\t\t\t},\n\t\t},\n`;
+        return `\t\t${name} = StyledTextCLS {\n\t\t\tInputs = {\n\t\t\t\tText = ${input(text)},\n${clsInput(rows, 4)}\t\t\t},\n\t\t},\n`;
     }
 
     // ------------------------------------------------------------ caption layout
 
     // Applies case/punctuation, drops words that end up empty, and lays the text out.
-    // Returns { text, words: [{ text, s, e, f, fe, emph, at, scale, dir, noAccent }] } with s/e character offsets,
+    // Returns { text, words: [{ text, s, e, f, fe, emph, at, scale, dir, noAccent, count }] } with s/e character offsets,
     // f/fe the word's start and end frames relative to the clip, `at` where a Whip word was dragged,
     // scale and dir a Whip word's size and whip directions given by hand, and noAccent a Whip accent
-    // taken off it in Edit.
+    // taken off it in Edit. count: a number that counts (core/count.js), text its final value.
     function prepare(caption, clipStart, look) {
         const kept = [];
         let lineBreak = null;
         caption.words.forEach((w, i) => {
-            const t = textfx.apply(w.text, look.caseMode, look.strip);
-            if (!t) return;
+            const written = textfx.apply(w.text, look.caseMode, look.strip);
+            if (!written) return;
+            const c = w.count ? count.resolve(written, w.count) : null;
+            const t = c ? c.text : written;
             if (caption.lineBreak != null && i >= caption.lineBreak && lineBreak == null && kept.length) lineBreak = kept.length;
-            kept.push({ text: t, f: Math.max(0, w.start - clipStart), fe: Math.max(0, w.end - clipStart), emph: w.emph || null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent });
+            kept.push({ text: t, f: Math.max(0, w.start - clipStart), fe: Math.max(0, w.end - clipStart), emph: w.emph || null, at: w.at || null, scale: w.scale || null, dir: w.dir || null, noAccent: !!w.noAccent, count: c });
         });
-        let text = '';
-        kept.forEach((w, i) => {
-            if (i > 0) text += i === lineBreak ? '\n' : ' ';
-            w.s = text.length;
-            text += w.text;
-            w.e = text.length;
-        });
-        return { text, words: kept };
+        const all = layText(kept.map((w) => w.text), lineBreak);
+        kept.forEach((w, i) => Object.assign(w, all.at[i]));
+        return { text: all.text, words: kept, lineBreak };
     }
+
+    // The words as one text, and where each starts and ends in it.
+    function layText(texts, lineBreak) {
+        let text = '';
+        const at = texts.map((s, i) => {
+            if (i > 0) text += i === lineBreak ? '\n' : ' ';
+            const from = text.length;
+            text += s;
+            return { s: from, e: text.length };
+        });
+        return { text, at };
+    }
+
+    // The counters of a caption made of whole-line text layers, or null without any: the text of
+    // every frame that changes (keys), and the frames themselves with where each word sits then, so
+    // the write-on keys and the styling follow it. steady: the line keeps its length, as it does
+    // unless a number loses digits counting down. hidden: words show as they're spoken.
+    function counters(words, lineBreak, opts) {
+        const runs = [];
+        words.forEach((w, i) => {
+            if (!w.count) return;
+            const [f0, f1] = count.span(w.count, w, opts);
+            runs.push({ i, c: w.count, f0, f1 });
+        });
+        if (!runs.length) return null;
+        // The line on a frame: its text, where each word sits, and each number's place (count.slot).
+        const lay = (f) => {
+            const slots = new Map(runs.map((r) => [r.i, count.slot(r.c, (f - r.f0) / (r.f1 - r.f0), opts.blank && opts.blank(words[r.i]))]));
+            return Object.assign(layText(words.map((w, i) => (slots.has(i) ? slots.get(i).text : w.text)), lineBreak), { slots });
+        };
+        const frames = new Set([0]);
+        for (const r of runs) for (let f = r.f0; f <= r.f1; f++) frames.add(f);
+        const sorted = [...frames].sort((a, b) => a - b);
+        const keys = sorted.map((f) => [f, lay(f).text]);
+        return { runs, lay, frames: sorted, keys, steady: keys.every(([, s]) => s.length === keys[0][1].length) };
+    }
+
+    // A caption's counters as its comp runs them, for the preview: [{ i (kept word), c, f0, f1 }] in
+    // clip frames.
+    function countRuns(caption, clip, look) {
+        const p = prepare(caption, clip.start, look);
+        const mode = (STYLES[look.style] || STYLES.highlight).mode;
+        if (mode === 'whip') {
+            const times = whip.timing(p.words.map((w) => w.f), clip.end - clip.start, whip.settings(look.whip));
+            return p.words.map((w, i) => {
+                const [f0, f1] = w.count ? whipSpan(w, times[i], look.fps) : [];
+                return { i, c: w.count, f0, f1 };
+            }).filter((r) => r.c);
+        }
+        const k = counters(p.words, p.lineBreak, { fps: look.fps, end: clip.end - clip.start, hidden: mode !== 'karaoke' && mode !== 'plain' });
+        return k ? k.runs : [];
+    }
+
+    // The last frame a caption's numbers are still counting on (0 without any).
+    function countEnd(caption, clip, look) {
+        return Math.max(0, ...countRuns(caption, clip, look).map((r) => r.f1));
+    }
+
+    // The font a word is drawn in: [family, style].
+    function faceOf(look, e) {
+        if (e && e.font) return [e.font, e.fontStyle || styleFor(e.font)];
+        return [look.font || DEFAULT_FONT, look.fontStyle || (look.font ? styleFor(look.font) : DEFAULT_WEIGHT)];
+    }
+
+    // The fonts of the captions' numbers that count, whose digits build() needs (look.digits).
+    function countFaces(captions, look) {
+        const faces = new Map();
+        for (const c of captions) for (const w of c.words) if (w.count) faces.set(faceOf(look, w.emph).join('|'), faceOf(look, w.emph));
+        return [...faces.values()];
+    }
+    // Those whose box or underline breaks in two if the font has no no-break space (sfntDigits'
+    // blank): it's drawn word by word, and the number gains digits with something glued after it.
+    function splitFaces(captions, look) {
+        const active = (STYLES[look.style] || STYLES.highlight).active || {};
+        if (!(look.style === 'whip' ? look.whip && look.whip.bar : active.bar || (active.box && active.box.level === 2))) return [];
+        const faces = new Map();
+        for (const cap of captions) {
+            if (!cap.words.some((w) => w.count)) continue;
+            for (const { count: c, emph } of prepare(cap, 0, look).words) {
+                if (c && c.suffix && count.run(c, 0).length < c.text.length) faces.set(faceOf(look, emph).join('|'), faceOf(look, emph));
+            }
+        }
+        return [...faces.values()];
+    }
+    const digitsOf = (look, e) => (look.digits && look.digits[faceOf(look, e).join('|')]) || null;
 
     // ------------------------------------------------------------ starter styles
 
@@ -240,14 +381,17 @@
     //         font, fontStyle, color (main text override), emphOverride: { color, size },
     //         accent, box, pop, dim (see tuned), outline: { on, color, width },
     //         fade: { on, in, out (frames), rest (%) }, tracking: { on, from (%), over (% of the caption) },
-    //         whip (its settings), light (Whip: motion blur off while editing) }
+    //         whip (its settings), light (Whip: motion blur off while editing),
+    //         digits: { 'Family|Style': fonts.sfntDigits } (of countFaces, for the numbers that count) }
     function build(caption, clip, look) {
         const style = tuned(look);
         if (style.mode === 'whip') return buildWhip(caption, clip, look);
         const duration = Math.max(1, clip.end - clip.start);
-        const { text, words } = prepare(caption, clip.start, look);
+        const { text, words, lineBreak } = prepare(caption, clip.start, look);
         const N = Math.max(1, text.length);
         const first = words.length ? words[0] : null;
+        const counting = counters(words, lineBreak, { fps: look.fps, end: duration, hidden: style.mode === 'reveal' || style.mode === 'type', blank: (w) => (digitsOf(look, w.emph) || {}).blank });
+        const shownText = counting ? { op: 'CountText', src: 'Value' } : text;
         const at = (w, k) => (k === 0 ? 0 : w.f);
         const emphOf = (w) => (w.emph ? Object.assign({}, w.emph, look.emphOverride || {}) : null);
 
@@ -256,7 +400,7 @@
             Width: look.width || 1920,
             Height: look.height || 1080,
             UseFrameFormatSettings: 1,
-            StyledText: text,
+            StyledText: shownText,
             Font: look.font || DEFAULT_FONT,
             Style: look.fontStyle || (look.font ? styleFor(look.font) : DEFAULT_WEIGHT),
             Size: look.size || 0.075,
@@ -267,6 +411,19 @@
 
         const tools = [];
         const extra = []; // splines and modifiers
+        if (counting) extra.push(textSpline('CountText', counting.keys));
+        // Stepped write-on keys, one per word: value(word's place, all the characters, its index).
+        // While a number changes the line's length, they're worked out again every frame.
+        const steps = (value) => {
+            if (!counting || counting.steady) return words.map((w, k) => [at(w, k), value(w, N, k)]);
+            const frames = [...new Set(words.map((w, k) => at(w, k)).concat(counting.frames))].sort((a, b) => a - b);
+            return frames.map((f) => {
+                let k = 0;
+                while (k + 1 < words.length && words[k + 1].f <= f) k++;
+                const now = counting.lay(f);
+                return [f, value(now.at[k], Math.max(1, now.text.length), k)];
+            });
+        };
         const reveal = style.mode === 'reveal' && !!first;
         // The shadow goes on the layers that draw each glyph first: Base, and Active only in
         // reveal styles (Pop). Karaoke Active words sit exactly on top of Base, so a shadow there
@@ -279,9 +436,25 @@
         // Emphasized words are styled in place. Every text layer gets the same font and size
         // ranges so they line up; colors go where the layer shows them.
         const emphasized = words.some((w) => emphOf(w));
+        // Letters drifting apart (driftKeys): every layer's letter spacing (Text+ CharacterSpacing,
+        // 1 = normal) from one spline, so the layers stay lined up. The panel measures how far each
+        // caption may spread before its widest line leaves the frame (caption.driftMax).
+        const tr = look.tracking && look.tracking.on ? look.tracking : null;
+        const drift = tr && tr.speed > 0 ? driftKeys(tr, duration, look.fps || 30, caption.driftMax) : null;
+        // A number that counts carries its own spacing, so it follows the drift frame by frame.
+        const styleFrames = !counting ? null : drift ? Array.from({ length: duration }, (_, f) => f) : counting.frames;
         const styled = (name, inputs, colors) => {
-            if (!emphasized) return inputs;
-            extra.push(clsTool(`${name}CLS`, text, clsRows(words, { size: common.Size, colors, emphOf })));
+            if (!emphasized && !counting) return inputs;
+            const opts = { size: common.Size, colors, emphOf };
+            extra.push(!counting ? clsTool(`${name}CLS`, text, clsRows(words, opts)) : clsOver(`${name}CLS`, shownText, changes(styleFrames, (f) => {
+                const now = counting.lay(f);
+                const rows = clsRows(words.map((w, i) => Object.assign({}, w, now.at[i])), opts);
+                now.slots.forEach((s, i) => {
+                    const e = emphOf(words[i]);
+                    rows.push(...slotRows(s, now.at[i].s, digitsOf(look, e), drift ? between(drift, f) : 1, i && i !== lineBreak ? (e && e.size) || 1 : 0));
+                });
+                return rows;
+            })));
             return Object.assign(inputs, { StyledText: { mod: `${name}CLS` } });
         };
 
@@ -290,7 +463,7 @@
             const backing = Object.assign({}, common, { Enabled1: 0 }, box(style.base.box));
             if (reveal) {
                 backing.End = { spline: 'BoxEnd' };
-                extra.push(spline('BoxEnd', words.map((w, k) => [at(w, k), endAt(w.e, N)]), true));
+                extra.push(spline('BoxEnd', steps((p, n) => endAt(p.e, n)), true));
             }
             tools.push(['Backing', styled('Backing', backing, false)]);
         }
@@ -303,13 +476,24 @@
         if (shadow) Object.assign(base, shadow);
         if (reveal) {
             base.End = { spline: 'BaseEnd' };
-            extra.push(spline('BaseEnd', [[0, 0]].concat(words.slice(1).map((w) => [w.f, endAt(w.s, N)])), true));
+            extra.push(spline('BaseEnd', steps((p, n, k) => (k ? endAt(p.s, n) : 0)), true));
         } else if (style.mode === 'type' && first) {
             // Each word types from the end of the previous one (its space included) between its
             // start and end frames, then holds until the next word starts.
             base.End = { spline: 'BaseEnd' };
             const keys = [];
-            words.forEach((w, k) => {
+            // A number that counts comes in whole, so with one every frame is keyed.
+            if (counting) {
+                for (let f = 0; f < duration; f++) {
+                    let k = 0;
+                    while (k + 1 < words.length && words[k + 1].f <= f) k++;
+                    const w = words[k];
+                    const now = counting.lay(f);
+                    const from = k ? now.at[k - 1].e : 0;
+                    const u = w.count ? 1 : Math.min(1, (f - at(w, k)) / Math.max(1, w.fe - at(w, k)));
+                    keys.push([f, endAt(from + (now.at[k].e - from) * u, Math.max(1, now.text.length))]);
+                }
+            } else words.forEach((w, k) => {
                 const from = k === 0 ? 0 : words[k - 1].e;
                 const f0 = at(w, k);
                 keys.push([f0, endAt(from, N)], [Math.max(f0 + 1, w.fe), endAt(w.e, N)]);
@@ -332,8 +516,8 @@
             if (a.glow) Object.assign(active, glow(a.glow));
             else if (outline && reveal) Object.assign(active, outline);
             if (shadow && reveal) Object.assign(active, shadow);
-            extra.push(spline('ActiveStart', words.map((w, k) => [at(w, k), startAt(w.s, N)]), true));
-            extra.push(spline('ActiveEnd', words.map((w, k) => [at(w, k), endAt(w.e, N)]), true));
+            extra.push(spline('ActiveStart', steps((p, n) => startAt(p.s, n)), true));
+            extra.push(spline('ActiveEnd', steps((p, n) => endAt(p.e, n)), true));
             if (a.pop) {
                 // Each word pops in: 60% → 110% → 100% of its size, cut short by the next word, then
                 // holds 100% to its last frame. The keys are linear: without that hold the size slid
@@ -362,12 +546,8 @@
             inputs.Style = { value: common.Style, expr: 'Base.Style' };
         }
 
-        // Letters drifting apart (driftKeys): every layer's letter spacing (Text+ CharacterSpacing,
-        // 1 = normal) from one spline, so the layers stay lined up. The panel measures how far each
-        // caption may spread before its widest line leaves the frame (caption.driftMax).
-        const tr = look.tracking && look.tracking.on ? look.tracking : null;
-        if (tr && tr.speed > 0) {
-            extra.push(spline('Tracking', driftKeys(tr, duration, look.fps || 30, caption.driftMax), false));
+        if (drift) {
+            extra.push(spline('Tracking', drift, false));
             for (const [, inputs] of tools) inputs.CharacterSpacing = { spline: 'Tracking' };
         }
         return assemble(tools, extra, duration, common.Center, fadeKeys(look.fade, duration));
@@ -399,6 +579,14 @@
     // most spacing its widest line takes inside the frame) stops it there and holds; a line with no
     // room at all keeps its starting spacing. Keys: [frame, CharacterSpacing].
     const DRIFT_LINEAR = 1.5;
+    // The value of linear keys on a frame.
+    function between(keys, f) {
+        const i = keys.findIndex(([at]) => at >= f);
+        if (i < 0) return keys[keys.length - 1][1];
+        if (!i) return keys[0][1];
+        const [f0, v0] = keys[i - 1], [f1, v1] = keys[i];
+        return v0 + (v1 - v0) * (f - f0) / (f1 - f0);
+    }
     function driftKeys(tr, duration, fps, max) {
         const last = Math.max(1, duration - 1);
         const start = trackingStart(tr.from);
@@ -448,8 +636,9 @@
     // word settled (Pop's grow takes 5 frames); with drift the letters spread to the very end, so as
     // late as possible. Either way never into the fade-out (owner, 2026-11-26: the playhead sat on
     // the clip's last frame, already faded away) nor before the fade-in ends. words: [{ start, end }]
-    // in clip frames. Starter styles only: bin templates get no fade or drift; Whip has restFrame.
-    function showFrame(words, length, look) {
+    // in clip frames. counted: the frame its numbers
+    // stop counting on (countEnd). Starter styles only: bin templates get no fade or drift; Whip has restFrame.
+    function showFrame(words, length, look, counted) {
         const last = Math.max(0, length - 1);
         // fadeKeys: [0, 0] → [in, rest] with a fade-in, [last − out, rest] → [last, 0] with a fade-out.
         const keys = fadeKeys(look && look.fade, length) || [];
@@ -458,7 +647,7 @@
         const shown = n > 1 && keys[n - 1][1] === 0 ? keys[n - 2][0] : last;
         const drift = look && look.tracking && look.tracking.on && look.tracking.speed > 0;
         const w = words && words.length ? words[words.length - 1] : null;
-        const settled = w ? Math.max(w.end - 1, w.start + 6) : 0;
+        const settled = w ? Math.max(w.end - 1, w.start + 6, counted || 0) : 0;
         const want = drift ? shown : Math.min(settled, shown);
         return Math.round(Math.min(last, Math.max(0, faded, want)));
     }
@@ -554,6 +743,9 @@
         });
         const keys = whip.animate(placed, words.map((w) => w.f), duration, s, look.fade && look.fade.on ? look.fade : null);
         const name = (i) => `W${i + 1}`;
+        // A number that counts does it from the moment its word whips in until, at most, it leaves.
+        // Alone in its Text+, it moves no other word.
+        const counted = whipCounts(words, keys, look);
         // The first word in the caption's own font and colour leads; the others follow it, so the
         // Inspector's Font and Text Color change them all (emphasized words keep theirs).
         const lead = placed.findIndex((p) => !(p.emph && p.emph.font));
@@ -571,7 +763,7 @@
             const follow = (j, key, value) => (j < 0 || j === i ? value : { value, expr: `${name(j)}.${key}` });
             const own = !!(e && e.font);
             const inputs = {
-                GlobalOut: duration - 1, Width: W, Height: H, UseFrameFormatSettings: 1, StyledText: p.text,
+                GlobalOut: duration - 1, Width: W, Height: H, UseFrameFormatSettings: 1, StyledText: counted[i] ? { mod: `${n}CLS` } : p.text,
                 Font: own ? e.font : follow(lead, 'Font', font),
                 Style: own ? e.fontStyle || styleFor(e.font) : follow(lead, 'Style', fontStyle),
                 Size: tp.size,
@@ -599,6 +791,11 @@
                 [b.shutter]: i ? { value: shutter, expr: `W1.${b.shutter}` } : shutter, [b.bias]: 0, [b.spread]: 1
             });
             body += textTool(n, inputs);
+            if (counted[i]) {
+                const at = new Map(counted[i]);
+                body += clsOver(`${n}CLS`, { op: `${n}Count`, src: 'Value' }, changes([...at.keys()], (f) => slotRows(at.get(f), 0, digitsOf(look, e), inputs.CharacterSpacing || 1, 0))) +
+                    textSpline(`${n}Count`, counted[i].map(([f, x]) => [f, x.text]));
+            }
 
             const d = p.dist / W;
             const dOut = (p.outDist != null ? p.outDist : p.dist) / W;
@@ -638,6 +835,21 @@
         return wrap(body + placeTool(last, [s.x / 100, 1 - s.y / 100]), published, duration);
     }
 
+    const whipSpan = (w, t, fps) => count.span(w.count, { f: Math.round(t.inAt) }, { fps, end: Math.round(t.outAt), hidden: true });
+    // Each Whip word's keys, [[frame, count.slot]], or null for the words that don't count.
+    function whipCounts(words, keys, look) {
+        return words.map((w, i) => {
+            if (!w.count) return null;
+            const [f0, f1] = whipSpan(w, keys[i].timing, look.fps);
+            const slot = (u) => count.slot(w.count, u, (digitsOf(look, w.emph) || {}).blank);
+            const out = f0 > 0 ? [[0, slot(0)]] : [];
+            // Half a frame early: the word's motion blur looks a little to both sides of the frame, and
+            // with a key right on it drew the last number over the new one (seen in Resolve, 2026-12-25).
+            for (let f = f0; f <= f1; f++) out.push([f ? f - 0.5 : 0, slot((f - f0) / (f1 - f0))]);
+            return out;
+        });
+    }
+
     // The word positions in a Whip comp read back from Resolve (ExportFusionComp), where the editor
     // may have dragged them: each word's text and its Text+ Center at rest, in Fusion's units, after
     // the caption's own Position and Size (Place). Null when the comp isn't a Whip caption.
@@ -662,8 +874,13 @@
         const words = [];
         for (let i = 1; own(`W${i}`); i++) {
             const t = /\n\t*StyledText\s*=\s*Input\s*\{\s*Value\s*=\s*"((?:[^"\\]|\\.)*)"/.exec(own(`W${i}`));
+            // A number that counts: the last text it's keyed to, through its styling (Fusion names
+            // the splines its own way once it saves the comp).
+            const source = (name, key) => (new RegExp(`\\n\\t*${key}\\s*=\\s*Input\\s*\\{\\s*SourceOp\\s*=\\s*"([^"]+)"`).exec(own(name) || '') || [])[1];
+            const last = (own(source(source(`W${i}`, 'StyledText'), 'Text')) || '').match(/Value\s*=\s*Text\s*\{\s*Value\s*=\s*"(?:[^"\\]|\\.)*"/g);
+            const said = t ? t[1] : last ? /"((?:[^"\\]|\\.)*)"$/.exec(last[last.length - 1])[1] : null;
             const vector = own(`W${i}In`) || own(`W${i}Path`);
-            if (!t || !vector) return null;
+            if (said == null || !vector) return null;
             // Fusion leaves out an input at its default ({ 0.5, 0.5 }); a keyed one links a spline
             // instead, which isn't a place to keep (center null: left alone).
             const keyed = /\n\t*Origin\s*=\s*Input\s*\{\s*SourceOp/.test(vector);
@@ -678,7 +895,7 @@
             // angle, or one Vector per word, is null). Fusion leaves out its default, 0.
             const angle = (src) => (!src || /\n\t*Angle\s*=\s*Input\s*\{\s*SourceOp/.test(src) ? null : number(src, 'Angle', 0));
             words.push({
-                text: t[1].replace(/\\n/g, '\n').replace(/\\(.)/g, '$1'), center: at, size: sizeKeyed ? null : number(tp, 'Size', 0.08),
+                text: said.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1'), center: at, size: sizeKeyed ? null : number(tp, 'Size', 0.08),
                 in: angle(own(`W${i}In`)), out: angle(own(`W${i}Out`))
             });
         }
@@ -690,7 +907,7 @@
     // Tool headers ("Name = Type {"), at any depth so tools inside macros count too. A tool's
     // block runs until the next header at the same or a shallower indentation.
     const HEADER = /\n(\t*)([A-Za-z_]\w*|\["[^"]+"\])\s*=\s*([A-Z]\w*|ofx\.[\w.]+)\s*\{/g;
-    const NOT_TOOLS = new Set(['Input', 'InstanceInput', 'InstanceOutput', 'OperatorInfo', 'FuID', 'Gradient', 'Polyline', 'StyledText', 'Number']);
+    const NOT_TOOLS = new Set(['Input', 'InstanceInput', 'InstanceOutput', 'OperatorInfo', 'FuID', 'Gradient', 'Polyline', 'StyledText', 'Text', 'Number']);
 
     function toolBlocks(text) {
         const heads = [];
@@ -822,29 +1039,90 @@
     // short-form apps put their buttons and text, held for the whole clip and merged at `opacity`
     // over a transparent frame. No image file: a Loader in a comp makes Resolve add the file to the
     // Media Pool every time, so the mask used to leave copies behind. The panel's preview draws the
-    // same zones (assets/guide-9x16.svg, written from these by tools/make-brand.js).
-    // opts: { width, height, duration, opacity (0–1) }
+    // same zones (maskSvg).
+    // opts: { width, height, duration, opacity (0–1), net (MASK_NETS) }
     // Layout in pixels at 1080×1920 (left, top, right, bottom), scaled to the timeline's width.
+    //
+    // What each app covers, one mask per app (owner, 2026-12-25: one for all of them wasn't accurate):
+    // safe is the box it leaves clear, less the button column, a corner at the bottom right: [left, top]
+    // of it. Posts first, then ads, which cover more (a button, a longer text).
+    // Posts: measured on the owner's phone (2:1, three-button bar, 2026-12-25). It shows the video's whole
+    // width and cuts some height; the figures hold whether it cuts both ends or only the bottom one. The
+    // sides are the ads' (a taller phone may crop there).
+    //   instagram     the name row at the bottom (one line of text under it), the buttons from the heart
+    //   youtube       the search suggestion over the name, which not every Short has (without it, 1520)
+    //   both          what's safe on the two
+    // Ads: the box each app publishes.
+    //   instagramAds  Meta's diagram for Reels, Stories and Facebook: 14 % top, 35 % bottom, 6 % sides, and
+    //                 a corner of 21 × 40 % (facebook.com/business/help/980593475366490, read 2026-12-25)
+    //   youtubeAds    Google's overlay for vertical video, measured (youtubesafezoneoverlay_vertical_final.png,
+    //                 support.google.com/google-ads/answer/13547298, 2026-12-25)
+    //   tiktokAds     its in-feed template as others measured it (adkit.so, yosefk.me, October 2026): TikTok
+    //                 only publishes files to download. Not checked against them.
+    //   allAds        what's safe on the three
+    const MASK_NETS = {
+        instagram: { name: 'INSTAGRAM', safe: [65, 180, 1015, 1530], column: [950, 630] },
+        youtube: { name: 'YOUTUBE SHORTS', safe: [48, 200, 1032, 1400], column: [920, 800] },
+        both: { name: 'INSTAGRAM + YOUTUBE', safe: [65, 200, 1015, 1400], column: [920, 630] },
+        instagramAds: { name: 'INSTAGRAM + FACEBOOK ADS', safe: [65, 269, 1015, 1248], column: [853, 1152] },
+        youtubeAds: { name: 'YOUTUBE ADS', safe: [48, 288, 888, 1248], column: null },
+        tiktokAds: { name: 'TIKTOK ADS', safe: [120, 240, 960, 1260], column: [780, 840] },
+        allAds: { name: 'ALL ADS', safe: [120, 288, 888, 1248], column: [780, 840] }
+    };
+    const maskNet = (net) => (Object.prototype.hasOwnProperty.call(MASK_NETS, net) ? net : 'both');
+    // Where the subtitle zone starts, over the bottom edge the app leaves clear.
+    const subtitlesTop = (bottom) => Math.min(1069, bottom - 248);
     // Colours (docs/BRAND.md section 11, 2026-10-16): blocked areas in the brand's ink, secondary text in
     // Night blue, the centre of attention in paper, the subtitle zone in Cap-o-matic's HUD orange.
     // `opacity` is each zone's share of the mask's own: the blocked areas full (ink at the mask's 70 %
     // darkens the video clearly; at 40 % it vanished on footage, owner 2026-10-16), the others 0.55,
     // about 40 % in the viewer, so the shot shows through them. Labels are drawn at the full mask opacity.
-    const MASK_ZONES = [
-        { box: [0, 0, 1080, 208], color: '#18181B', opacity: 1 },
-        { box: [913, 662, 1080, 1480], color: '#18181B', opacity: 1 },
-        { box: [0, 1480, 1080, 1920], color: '#18181B', opacity: 1 },
-        { box: [107, 276, 973, 385], color: '#9DB4E0', opacity: 0.55 },
-        { box: [246, 429, 834, 1017], color: '#F4F4F5', opacity: 0.55, round: true },
-        { box: [257, 1069, 823, 1398], color: '#FF8A1F', opacity: 0.55 }
-    ];
-    const MASK_LABELS = [
-        { text: 'BLOCKED', at: [540, 105], color: '#A1A1AA' },
-        { text: 'SECONDARY TEXT', at: [540, 331], color: '#2B3E6B' },
-        { text: 'CENTER OF\nATTENTION', at: [540, 723], color: '#52525B' },
-        { text: 'SUBTITLES', at: [540, 1230], color: '#18181B' },
-        { text: 'BLOCKED', at: [540, 1700], color: '#A1A1AA' }
-    ];
+    // The coloured ones are ours, not the apps': inside the safe box and even about the middle, where
+    // captions sit, so as wide as its narrower side.
+    function maskZones(net) {
+        const { safe: [l, t, r, b], column } = MASK_NETS[maskNet(net)];
+        const half = (right) => Math.min(540 - l, right - 540);
+        const wide = half(r);
+        const low = half(column ? column[0] : r);
+        const blocked = [[0, 0, 1080, t], [0, t, l, b], [r, t, 1080, b], [0, b, 1080, 1920]];
+        if (column) blocked.push([column[0], column[1], r, b]);
+        return blocked.map((box) => ({ box, color: '#18181B', opacity: 1 })).concat([
+            { box: [540 - wide, 304, 540 + wide, 404], color: '#9DB4E0', opacity: 0.55 },
+            { box: [270, 424, 810, 964], color: '#F4F4F5', opacity: 0.55, round: true },
+            { box: [540 - low, subtitlesTop(b), 540 + low, b], color: '#FF8A1F', opacity: 0.55 }
+        ]);
+    }
+    function maskLabels(net) {
+        const { name, safe: [, t, , b] } = MASK_NETS[maskNet(net)];
+        return [
+            { text: 'BLOCKED', at: [540, t / 2], color: '#A1A1AA' },
+            { text: 'SECONDARY TEXT', at: [540, 354], color: '#2B3E6B' },
+            { text: 'CENTER OF\nATTENTION', at: [540, 694], color: '#52525B' },
+            { text: 'SUBTITLES', at: [540, (subtitlesTop(b) + b) / 2], color: '#18181B' },
+            { text: `BLOCKED\n${name}`, at: [540, (b + 1920) / 2], color: '#A1A1AA' }
+        ];
+    }
+    // The panel preview's mask: the labels are Montserrat Medium at the comp's Text+ size (Montserrat's
+    // line is about 1.22 em). The panel shows the whole at the mask's opacity (css .pv-guide).
+    const MASK_TEXT = 0.075;
+    function maskSvg(net) {
+        const f = (n) => String(+n.toFixed(2));
+        const line = 0.8 * MASK_TEXT * 1080;
+        const zones = maskZones(net).map((z) => {
+            const [x0, y0, x1, y1] = z.box;
+            const paint = `fill="${z.color}"${z.opacity < 1 ? ` opacity="${z.opacity}"` : ''}/>`;
+            return z.round
+                ? `<ellipse cx="${f((x0 + x1) / 2)}" cy="${f((y0 + y1) / 2)}" rx="${f((x1 - x0) / 2)}" ry="${f((y1 - y0) / 2)}" ${paint}`
+                : `<rect x="${f(x0)}" y="${f(y0)}" width="${f(x1 - x0)}" height="${f(y1 - y0)}" ${paint}`;
+        });
+        const labels = maskLabels(net).map((l) => {
+            const rows = l.text.split('\n');
+            const top = l.at[1] - ((rows.length - 1) * line) / 2;
+            return `<text fill="${l.color}">${rows.map((row, i) => `<tspan x="${l.at[0]}" y="${f(top + i * line)}">${row}</tspan>`).join('')}</text>`;
+        });
+        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">' + zones.join('') +
+            `<g font-family="Montserrat, sans-serif" font-weight="500" font-size="${f(line / 1.22)}" text-anchor="middle" dominant-baseline="central">${labels.join('')}</g></svg>`;
+    }
 
     function guide(opts) {
         const last = Math.max(1, opts.duration) - 1;
@@ -862,7 +1140,7 @@
             TopLeftRed: 0, TopLeftGreen: 0, TopLeftBlue: 0, TopLeftAlpha: 0
         }));
         let prev = 'Frame';
-        MASK_ZONES.forEach((z, i) => {
+        maskZones(opts.net).forEach((z, i) => {
             const [x0, y0, x1, y1] = z.box.map((v) => v * k);
             const w = Math.round(x1 - x0);
             const h = Math.round(y1 - y0);
@@ -881,12 +1159,12 @@
             tools.push(merge(`Place${i + 1}`, prev, zone, place));
             prev = `Place${i + 1}`;
         });
-        MASK_LABELS.forEach((l, i) => {
+        maskLabels(opts.net).forEach((l, i) => {
             const [r, g, b] = rgb(l.color);
             const label = `Label${i + 1}`;
             tools.push(textTool(label, {
                 GlobalOut: last, Width: W, Height: H, UseFrameFormatSettings: 0, StyledText: l.text.replace(/\\n/g, '\n'),
-                Font: 'Montserrat', Style: 'Medium', Size: 0.075, Center: [l.at[0] * k / W, 1 - (l.at[1] * k) / H],
+                Font: 'Montserrat', Style: 'Medium', Size: MASK_TEXT, Center: [l.at[0] * k / W, 1 - (l.at[1] * k) / H],
                 Red1: r, Green1: g, Blue1: b
             }));
             tools.push(merge(`Write${i + 1}`, prev, label));
@@ -899,5 +1177,5 @@
         return `Composition {\n\tCurrentTime = 0,\n\tRenderRange = { 0, ${last} },\n\tGlobalRange = { 0, ${last} },\n\tTools = {\n${tools.join('')}\t},\n}\n`;
     }
 
-    return { STYLES, FUSION, build, fromTemplate, prepare, readWhip, guide, lua, fadeKeys, showFrame, trackingStart, driftKeys, MASK_ZONES, MASK_LABELS };
+    return { STYLES, FUSION, build, fromTemplate, prepare, countRuns, countEnd, countFaces, splitFaces, readWhip, guide, lua, fadeKeys, showFrame, trackingStart, driftKeys, MASK_NETS, maskNet, maskZones, maskLabels, maskSvg };
 });

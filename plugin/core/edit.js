@@ -1,9 +1,9 @@
 // Caption edits. Every function takes the caption list and returns a new one (the input is never
 // mutated), so the panel can keep earlier lists for undo. Unchanged edits return the same list.
 (function (root, factory) {
-    if (typeof module === 'object' && module.exports) module.exports = factory(require('./phrases'));
-    else (root.CapCore = root.CapCore || {}).edit = factory(root.CapCore.phrases);
-})(this, function (phrases) {
+    if (typeof module === 'object' && module.exports) module.exports = factory(require('./phrases'), require('./count'));
+    else (root.CapCore = root.CapCore || {}).edit = factory(root.CapCore.phrases, root.CapCore.count);
+})(this, function (phrases, count) {
     'use strict';
 
     function replaceAt(caps, ci, ...items) {
@@ -35,7 +35,7 @@
         const a = caps[ci];
         const b = caps[ci + 1];
         if (!a || !b) return caps;
-        const words = a.words.concat(b.words);
+        const words = inOrder(a.words.concat(b.words));
         const joined = { words, lineBreak: lineBreakFor(words, rules), nudgeStart: a.nudgeStart || 0, nudgeEnd: b.nudgeEnd || 0 };
         const pruned = (a.pruned || []).concat(b.pruned || []);
         if (pruned.length) joined.pruned = pruned;
@@ -124,7 +124,7 @@
             for (const w of c.pruned || []) all.push({ w, kept: false });
         }
         all.sort((a, b) => byStart(a.w, b.w));
-        const trimmed = phrases.trimStretched(all.map((x) => x.w), fps);
+        const trimmed = inOrder(phrases.trimStretched(all.map((x) => x.w), fps));
         const kept = [];
         const pruned = [];
         all.forEach((x, i) => (x.kept ? kept : pruned).push(trimmed[i]));
@@ -185,6 +185,21 @@
         return pairs;
     }
 
+    // Frames a word needs to be seen coming in. Words typed where there's less room than that share
+    // the time of the word before them (testers, 2026-12-25: five words typed between two said one
+    // right after the other took a frame each, the last ones after the next word).
+    const ROOM = 3;
+
+    // Words never start before the one they follow.
+    function inOrder(words) {
+        const out = words.slice();
+        for (let k = 1; k < out.length; k++) {
+            const start = out[k - 1].start;
+            if (out[k].start < start) out[k] = Object.assign({}, out[k], { start, end: Math.max(out[k].end, start + 1) });
+        }
+        return out;
+    }
+
     // Retyped caption text. Words that survive keep their timing and emphasis; new or changed
     // words share the time between their surviving neighbours by length. Empty text deletes it.
     function setText(caps, ci, text, rules) {
@@ -206,9 +221,24 @@
             const [oi2, nj2] = bounds[k + 1];
             const run = texts.slice(nj + 1, nj2);
             if (!run.length) continue;
-            const from = oi >= 0 ? old[oi].end : old[0].start;
-            const to = oi2 < old.length ? old[oi2].start : old[old.length - 1].end;
+            let from = oi >= 0 ? old[oi].end : old[0].start;
+            let to = oi2 < old.length ? old[oi2].start : old[old.length - 1].end;
             const replaced = old.slice(oi + 1, oi2);
+            if (to - from < run.length * ROOM) {
+                // No room: the word before gives its time up to share it, or the first one after.
+                const total = run.reduce((n, t) => n + t.length + 1, 0);
+                if (oi >= 0) {
+                    const w = out[nj];
+                    const own = w.text.length + 1;
+                    from = Math.min(from, Math.max(w.start + 1, w.start + Math.round((to - w.start) * (own / (own + total)))));
+                    out[nj] = Object.assign({}, w, { end: from });
+                } else if (oi2 < old.length) {
+                    const w = out[nj2];
+                    const own = w.text.length + 1;
+                    to = Math.max(to, Math.min(w.end - 1, from + Math.round((w.end - from) * (total / (own + total)))));
+                    out[nj2] = Object.assign({}, w, { start: to });
+                }
+            }
             const span = Math.max(to - from, run.length);
             const total = run.reduce((n, t) => n + t.length + 1, 0);
             let acc = 0;
@@ -221,7 +251,7 @@
             });
         }
         const lineBreak = texts.length === old.length ? c.lineBreak : lineBreakFor(out, rules);
-        return replaceAt(caps, ci, Object.assign({}, c, { words: out, lineBreak }));
+        return replaceAt(caps, ci, Object.assign({}, c, { words: inOrder(out), lineBreak }));
     }
 
     function sameEmph(a, b) {
@@ -248,7 +278,7 @@
             delete next.spell;
             return next;
         });
-        const words = c.words.slice(0, wi).concat(pieces, c.words.slice(wi + 1));
+        const words = inOrder(c.words.slice(0, wi).concat(pieces, c.words.slice(wi + 1)));
         const lineBreak = c.lineBreak != null && c.lineBreak > wi ? c.lineBreak + pieces.length - 1 : c.lineBreak;
         return replaceAt(caps, ci, Object.assign({}, c, { words, lineBreak }));
     }
@@ -296,6 +326,20 @@
         return replaceAt(caps, ci, Object.assign({}, c, { words }));
     }
 
+    // Words painted with the old brush take the new one's look (a preset brings its own brush: a
+    // yellow word would be lost on Magazine's cream card). Words painted any other way stay.
+    function rebrush(caps, was, now) {
+        if (!was || !now || !now.color || sameEmph(was, now)) return caps;
+        let changed = false;
+        const emph = { color: now.color, size: now.size || 1, font: now.font || '', fontStyle: now.fontStyle || '' };
+        const out = caps.map((c) => {
+            if (!c.words.some((w) => w.emph && sameEmph(w.emph, was))) return c;
+            changed = true;
+            return Object.assign({}, c, { words: c.words.map((w) => (w.emph && sameEmph(w.emph, was) ? Object.assign({}, w, { emph: Object.assign({}, emph) }) : w)) });
+        });
+        return changed ? out : caps;
+    }
+
     // A Whip style can colour a word by itself (Hierarchy's accent, whip.accentIndex). noAccent on
     // the word takes that colour off; it stays when the word is painted and unpainted later.
     function setNoAccent(caps, ci, wi, on) {
@@ -334,6 +378,36 @@
             }
         });
         return flags;
+    }
+
+    // Which words count up by themselves with "Animate every number" on (core/count.js): those with
+    // an amount. A bare year (1900–2099 with no currency or unit) isn't one.
+    function countFlags(words) {
+        const figures = figureFlags(words);
+        return words.map((w, i) => {
+            const n = count.parse(w.text);
+            if (!n) return false;
+            const bare = !/[$€£%]/.test(w.text) && !(i > 0 && figures[i - 1] && !hasDigit(words[i - 1].text)) && !(figures[i + 1] && !hasDigit(words[i + 1].text));
+            return !(bare && !n.grouped && !n.decimals && n.value >= 1900 && n.value <= 2099);
+        });
+    }
+
+    // A word's own counter settings and, when given, its text, kept as one word (a prefix may hold a
+    // no-break space). set: { count: { from } | false (never) | null (as the setting says), text }
+    function setCount(caps, ci, wi, set) {
+        const c = caps[ci];
+        if (!c || !c.words[wi]) return caps;
+        const w = Object.assign({}, c.words[wi]);
+        if (set.text && set.text !== w.text) {
+            w.text = set.text;
+            delete w.fixedFrom;
+            delete w.spell;
+        }
+        if ('count' in set) {
+            if (set.count == null) delete w.count;
+            else w.count = set.count;
+        }
+        return replaceAt(caps, ci, Object.assign({}, c, { words: c.words.map((x, k) => (k === wi ? w : x)) }));
     }
 
     // Paints every figure with the brush (its colour, size and font), leaving words already painted
@@ -517,7 +591,7 @@
     }
 
     return {
-        split, merge, setText, paint, setNoAccent, setLineBreak, nudge, resetNudge, captionAt, sameEmph, replaceWord, clearSpell, applySpell,
-        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript, figureFlags, paintFigures, hookCaption, setCta, insertAfter
+        split, merge, setText, paint, setNoAccent, setLineBreak, nudge, resetNudge, captionAt, sameEmph, rebrush, replaceWord, clearSpell, applySpell,
+        prunedView, prunedCount, prune, unprune, unpruneAll, regroup, toTranscript, figureFlags, countFlags, setCount, paintFigures, hookCaption, setCta, insertAfter
     };
 });

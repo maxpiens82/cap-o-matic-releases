@@ -57,6 +57,8 @@
             tracking: { on: isBool, from: isNum(50, 100), speed: isNum(1, 30) },
             // The hook: the first caption bigger, its key word in colour or another font.
             hook: { on: isBool, size: isNum(1, 2.5), color: isHex, font: isStr(100), fontStyle: isStr(100) },
+            // Numbers that count up (count.js), every one of them when on.
+            count: { on: isBool, secs: isNum(0.2, 4), easeIn: isBool, easeOut: isBool, zeros: isBool },
             // Whip: where its words go and how they whip in and out.
             whip: isWhip
         }
@@ -116,7 +118,10 @@
         const next = clone(settings);
         if (preset.style) next.style = clone(preset.style);
         next.rules = Object.assign({}, next.rules, clone(preset.rules || {}));
-        next.brush = Object.assign({}, next.brush, clone(preset.brush || {}));
+        // Painting the numbers by itself is the preset's to ask for: Data's doesn't stay for the next.
+        next.brush = Object.assign({}, next.brush);
+        delete next.brush.figures;
+        Object.assign(next.brush, clone(preset.brush || {}));
         const kept = {};
         for (const k of LOCAL_LOOK) if (next.look && k in next.look) kept[k] = next.look[k];
         next.look = Object.assign(clone(preset.look || {}), kept);
