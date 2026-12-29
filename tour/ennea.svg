@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620.85 108" width="620.85" height="108">
+  <title>ENNEA</title>
+  <defs><linearGradient id="night18" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="108"><stop offset="0" stop-color="#A9BDE6"/><stop offset="1" stop-color="#F4F4F5"/></linearGradient></defs>
+  <path fill="#F4F4F5" d="M0 4L60 4L60 14.5L10.5 14.5L10.5 48.75L56 48.75L56 59.25L10.5 59.25L10.5 93.5L60 93.5L60 104L0 104ZM119 108L119 0L188.5 80L188.5 12.09L199 0L199 108L129.5 28L129.5 95.91ZM408 4L468 4L468 14.5L418.5 14.5L418.5 48.75L464 48.75L464 59.25L418.5 59.25L418.5 93.5L468 93.5L468 104L408 104ZM521.15 108L571 0L620.85 108L604.03 97.57L571 26L537.97 97.57Z"/>
+  <path fill="url(#night18)" d="M264 108L264 0L333.5 80L333.5 12.09L344 0L344 108L274.5 28L274.5 95.91Z"/>
+</svg>

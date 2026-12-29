@@ -4,14 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cap-o-matic walkthrough</title>
-<meta name="description" content="How Cap-o-matic works: animated captions for DaVinci Resolve Studio, in six short steps.">
+<meta name="description" content="How Cap-o-matic works: animated captions for DaVinci Resolve Studio, in seven short steps.">
 <link rel="icon" href="favicon.svg">
 <link rel="stylesheet" href="fonts.css">
 <link rel="stylesheet" href="tour.css">
 </head>
 <body>
 <header class="head">
-  <div class="brand"><img src="../plugin/assets/logo.svg" alt="" width="26" height="26"><span>Cap-o-matic</span><span class="by" data-t="by"></span></div>
+  <div class="brand"><img src="../plugin/assets/logo.svg" alt="" width="26" height="26"><span>Cap-o-matic</span><span class="by"><span data-t="by"></span> <img src="ennea.svg" alt="ENNEA" height="11"></span></div>
   <p class="tag" data-t="tagline"></p>
   <div class="lang" role="group" aria-label="Language">
     <button type="button" data-lang="en">EN</button>
@@ -37,12 +37,14 @@
         <div class="shot">
           <svg viewBox="0 0 90 160" class="person"><circle cx="45" cy="58" r="17"/><path d="M8 160c2-40 17-62 37-62s35 22 37 62z"/></svg>
           <div class="cap" id="viewerCap"></div>
+          <canvas class="film" id="viewerText" width="428" height="760"></canvas>
         </div>
         <div class="tcode" id="tcode">01:00:00:00</div>
       </div>
 
       <div class="timeline" id="timeline">
         <div class="ruler" id="ruler"></div>
+        <div class="track v3"><b>V3</b><div class="lane" id="textLane"></div></div>
         <div class="track v2"><b>V2</b><div class="lane" id="capLane"></div></div>
         <div class="track v1"><b>V1</b><div class="lane"><div class="clip video">interview.mov</div></div></div>
         <div class="track a1"><b>A1</b><div class="lane"><div class="clip audio" id="wave"></div></div></div>
@@ -56,7 +58,7 @@
 
       <div class="downloads" id="downloads">
         <div class="dtop" data-t="downloads"></div>
-        <div class="file" id="file"><span class="ico">LUA</span><span>Cap-o-matic-0.2.30.lua</span></div>
+        <div class="file" id="file"><span class="ico">LUA</span><span>Cap-o-matic-0.2.31.lua</span></div>
       </div>
 
       <div class="restart" id="restart" data-t="restarting"></div>

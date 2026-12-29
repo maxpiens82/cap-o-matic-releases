@@ -1,0 +1,65 @@
+/* The quick guide (tools/quick-guide.js), over manual.css: landscape pages on white, one step on each. */
+@page {
+    size: A4 landscape; margin: 0;
+    @bottom-left { content: ''; }
+    @bottom-right { content: ''; }
+}
+:root { --bg: #fff; --surface: #f4f4f5; --raised: #ededf0; --line: #d4d4d8; --text: #27272a; --strong: #09090b; --muted: #52525b; --accent-text: #a84a00; --night-wash: #eaf0fa; }
+html { font-size: 16px; line-height: 1.5; }
+* { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+.quick .page { position: relative; width: 297mm; height: 209.5mm; max-width: none; margin: 0; padding: 14mm 16mm; border: 0; overflow: hidden; break-after: page; break-inside: avoid; background: #fff; }
+.quick .page:last-child { break-after: auto; }
+.quick h2 { display: flex; align-items: center; gap: 6mm; margin: 0 0 8mm; font-size: 35px; line-height: 1.1; }
+.quick h2 .num { display: grid; place-items: center; width: 15mm; height: 15mm; margin: 0; border-radius: 3mm; background: var(--accent); color: #18181b; font: 700 32px/1 var(--head); vertical-align: 0; }
+.quick p, .quick li { max-width: none; }
+
+/* The number that ties what to do with where. */
+.quick .n { display: grid; place-items: center; flex: none; width: 8mm; height: 8mm; border-radius: 50%; background: var(--accent); color: #18181b; font: 700 17px/1 var(--head); font-style: normal; }
+
+/* ---- cover ---- */
+.quick .front { display: grid; grid-template-columns: 102mm 1fr; grid-template-rows: 1fr auto; gap: 10mm 12mm; align-items: center; }
+.quick .front h1 { margin: 6mm 0 0; color: var(--strong); font: 700 58px/1 var(--head); font-stretch: 112.5%; letter-spacing: -.02em; white-space: nowrap; }
+.quick .front .kicker { margin: 3mm 0 0; color: var(--accent-text); font: 500 26px/1.3 var(--head); font-stretch: 112.5%; }
+.quick .front .lead { margin: 5mm 0 0; font-size: 20px; line-height: 1.45; }
+.quick .front figure { margin: 0; }
+.quick .front .shots { margin: 0; gap: 5mm; }
+.quick .fig-steps { grid-column: 1 / -1; }
+.quick .steps { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5mm; }
+
+/* ---- installing ---- */
+.quick .once { margin: -3mm 0 8mm; color: var(--muted); font-size: 19px; }
+.quick .fig-install { margin: 0; }
+.quick .install { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6mm; }
+.quick .install li { padding: 0; background: none; }
+.quick .install li > b { display: none; }
+.quick .install .art { height: 68mm; margin: 0; border-radius: 3mm; zoom: 1; }
+.quick .install .art > * { zoom: 1.65; }
+.quick .under { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6mm; margin: 6mm 0 9mm; padding: 0; list-style: none; }
+.quick .under li, .quick .do li { display: flex; gap: 4mm; margin: 0; padding: 0; }
+.quick .under p { margin: 0; font-size: 17px; }
+.quick .note { max-width: none; margin: 0; font-size: 17px; }
+
+/* ---- a step ---- */
+.quick .step { display: grid; grid-template-columns: 1fr auto; gap: 12mm; align-items: start; }
+.quick .do ol { display: grid; gap: 7mm; margin: 0; padding: 0; list-style: none; }
+.quick .do li p { margin: 0; font-size: 20px; line-height: 1.42; }
+.quick .shot-panel { position: relative; height: 178mm; margin-top: -23mm; border-radius: 2.5mm; }
+.quick .pair { display: grid; grid-template-columns: auto auto; justify-content: space-between; }
+.quick .pair .do { width: 124mm; }
+.quick .pair .shot-panel { width: 116mm; height: 116mm; margin: 0 0 7mm; }
+.quick .pair ol { gap: 3.5mm; }
+.quick .pair li p { font-size: 18px; }
+.quick .shot-panel img { display: block; height: 100%; width: auto; border-radius: 2.5mm; }
+.quick .ring { position: absolute; border-radius: 2mm; outline: 1mm solid var(--accent); outline-offset: .6mm; }
+.quick .ring .n { position: absolute; left: -6.5mm; top: -6mm; box-shadow: 0 0 0 .6mm #fff; }
+.quick .ring.right .n { left: auto; right: -9.5mm; top: calc(50% - 4mm); }
+
+/* ---- the last page ---- */
+.quick .do h3 { margin: 10mm 0 3mm; font-size: 22px; }
+.quick .do dl { margin: 0; border-bottom: 1px solid var(--line); }
+.quick .do dl div { padding: 2.6mm 0; border-top: 1px solid var(--line); }
+.quick .do dt { color: var(--strong); font-weight: 600; font-size: 17px; }
+.quick .do dd { margin: 0; font-size: 16px; }
+.quick .more { margin: 5mm 0 0; color: var(--muted); font-size: 15px; }
+.quick .sign { position: absolute; left: 16mm; bottom: 12mm; }
